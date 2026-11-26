@@ -35,7 +35,7 @@ With no engine argument in common code, Ktor picks the engine from each target's
 
 ## Requirements
 
-The SDK builds all its targets from `commonMain` code: `jvm`, Android, `iosArm64`, `iosSimulatorArm64`, `macosArm64`, `tvosArm64` and `tvosSimulatorArm64`.
+The SDK builds all its targets from `commonMain` code: `jvm`, Android, `iosArm64`, `iosSimulatorArm64`, `macosArm64`, `macosX64`, `tvosArm64` and `tvosSimulatorArm64`. `macosX64` (Intel Macs) is deprecated by Kotlin and stays while Kotlin builds it; an Apple silicon host skips its test task, so CI links its test binary.
 
 Apple targets produce klibs. A Swift-only app therefore needs its own Kotlin Multiplatform module that depends on the SDK.
 
@@ -449,7 +449,7 @@ Run these commands from `sdk/kotlin` in a checkout. Gradle 9.8.0 needs a JVM fro
 
 ```
 ./gradlew --console=plain assemble check
-./gradlew --console=plain -Popenwatchparty.android=false compileKotlinIosArm64 compileKotlinTvosArm64 macosArm64Test iosSimulatorArm64Test tvosSimulatorArm64Test
+./gradlew --console=plain -Popenwatchparty.android=false compileKotlinIosArm64 compileKotlinTvosArm64 linkDebugTestMacosX64 macosArm64Test iosSimulatorArm64Test tvosSimulatorArm64Test
 ./gradlew --console=plain connectedAndroidDeviceTest
 ```
 

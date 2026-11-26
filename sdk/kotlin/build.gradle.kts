@@ -116,6 +116,8 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
     macosArm64()
+    // Intel Macs (a universal Mac app links both macOS targets). Deprecated by Kotlin, still built.
+    macosX64()
     tvosArm64()
     tvosSimulatorArm64()
 

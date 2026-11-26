@@ -87,5 +87,5 @@ jobs:
       - name: Build Apple targets and run the vectors
         run: >-
           ./gradlew --console=plain -Popenwatchparty.android=false
-          compileKotlinIosArm64 compileKotlinTvosArm64
+          compileKotlinIosArm64 compileKotlinTvosArm64 linkDebugTestMacosX64
           macosArm64Test iosSimulatorArm64Test tvosSimulatorArm64Test
