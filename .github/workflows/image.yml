@@ -1,5 +1,5 @@
 # Builds the relay image for linux/amd64 and linux/arm64 on every push and pull request. Pushes it to
-# ghcr.io/edde746/owp-relay only for tags relay-v<version>: relay-v1.2.3 publishes 1.2.3, 1.2 and 1; a pre-release
+# ghcr.io/plezyorg/owp-relay only for tags relay-v<version>: relay-v1.2.3 publishes 1.2.3, 1.2 and 1; a pre-release
 # tag (relay-v1.3.0-rc.1) publishes only its own version.
 name: image
 
@@ -26,7 +26,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/edde746/owp-relay
+          images: ghcr.io/plezyorg/owp-relay
           flavor: latest=false
           tags: |
             type=match,pattern=^relay-v(\d+\.\d+\.\d+.*)$,group=1

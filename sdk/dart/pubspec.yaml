@@ -4,8 +4,8 @@ description: >-
   sync with everyone else in it.
 version: 1.1.0
 homepage: https://openwatch.party
-repository: https://github.com/edde746/openwatchparty/tree/main/sdk/dart
-issue_tracker: https://github.com/edde746/openwatchparty/issues
+repository: https://github.com/PlezyOrg/openwatchparty/tree/main/sdk/dart
+issue_tracker: https://github.com/PlezyOrg/openwatchparty/issues
 topics:
   - watch-party
   - sync

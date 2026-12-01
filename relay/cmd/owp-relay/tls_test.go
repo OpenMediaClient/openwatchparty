@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/edde746/openwatchparty/relay/internal/relay"
+	"github.com/PlezyOrg/openwatchparty/relay/internal/relay"
 	"github.com/gorilla/websocket"
 )
 

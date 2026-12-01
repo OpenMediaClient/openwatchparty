@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/edde746/openwatchparty/relay/internal/relay"
+	"github.com/PlezyOrg/openwatchparty/relay/internal/relay"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )

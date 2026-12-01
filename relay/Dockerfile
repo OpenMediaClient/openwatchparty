@@ -1,6 +1,6 @@
 # owp-relay image. Build context: relay/.
 #
-#   docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION=1.0.0 -t ghcr.io/edde746/owp-relay relay
+#   docker buildx build --platform linux/amd64,linux/arm64 --build-arg VERSION=1.0.0 -t ghcr.io/plezyorg/owp-relay relay
 #
 # The build stage runs on the builder's platform and cross-compiles, so a multi-platform build needs no emulation.
 # VERSION shows up in /metrics as owp_build_info{version="…"}.
