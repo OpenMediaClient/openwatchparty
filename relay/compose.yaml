@@ -10,7 +10,7 @@ name: owp-relay
 
 services:
   relay:
-    image: ghcr.io/plezyorg/owp-relay:1
+    image: ghcr.io/openmediaclient/owp-relay:1
     restart: unless-stopped
     environment:
       # TLS on an unprivileged port, published as 443 below, so the relay needs no capability. The certificate comes

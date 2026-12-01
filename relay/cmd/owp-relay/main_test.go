@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/PlezyOrg/openwatchparty/relay/internal/relay"
+	"github.com/OpenMediaClient/openwatchparty/relay/internal/relay"
 	"github.com/gorilla/websocket"
 )
 

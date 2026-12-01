@@ -1,4 +1,4 @@
-module github.com/PlezyOrg/openwatchparty/relay
+module github.com/OpenMediaClient/openwatchparty/relay
 
 go 1.26.0
 
