@@ -171,11 +171,15 @@ void main() {
         buffering: player.boolean('buffering'),
         durationMs: player.nullableInteger('durationMs'),
         canSetRate: player.boolean('canSetRate'),
-        appliedRate: player.number('rate'),
+        appliedRate: player.map['rate'] == null ? null : player.number('rate'),
         seekAccuracyMs: player.optInteger('seekAccuracyMs') ?? 0,
       ),
       nudging: input.boolean('nudging'),
       sinceSeekMs: input.nullableInteger('sinceSeekMs'),
+      seekTookMs: input.nullableInteger('seekTookMs'),
+      playTookMs: input.nullableInteger('playTookMs'),
+      catchingUp: input.boolean('catchingUp'),
+      catchUps: input.integer('catchUps'),
     );
     return {
       'actions': [
@@ -189,6 +193,8 @@ void main() {
       ],
       'nudging': result.nudging,
       'playInMs': result.playInMs,
+      'catchingUp': result.catchingUp,
+      'catchUps': result.catchUps,
     };
   });
 

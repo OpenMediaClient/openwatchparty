@@ -517,11 +517,8 @@ final class _Run {
           party.attachPlayer(player(s['player'] as String), s['ref'] as String);
         case 'setMedia':
           final media = parseMedia(s['media']);
-          if (s['positionMs'] case final int positionMs) {
-            party.setMedia(media, s['ref'] as String, positionMs: positionMs);
-          } else {
-            party.setMedia(media, s['ref'] as String);
-          }
+          party.setMedia(media, s['ref'] as String,
+              positionMs: s['positionMs'] as int? ?? 0, autoplay: s['autoplay'] as bool? ?? true);
         case 'clearMedia':
           party.clearMedia();
         case 'play':
@@ -536,6 +533,8 @@ final class _Run {
           party.setOffset(s['ms'] as int);
         case 'setControl':
           party.setControl(Control.values.byName(s['mode'] as String));
+        case 'setMediaControl':
+          party.setMediaControl(Control.values.byName(s['mode'] as String));
         case 'lock':
           party.lock(s['locked'] as bool);
         case 'kick':
@@ -610,6 +609,7 @@ final class _Run {
       'connection' => state.connection.name,
       'peerId' => state.peerId,
       'room' => state.room?.rev,
+      'autoplay' => state.room?.autoplay,
       'media' => state.media?.title,
       'match' => switch (state.match) {
           null => null,
@@ -631,6 +631,7 @@ final class _Run {
       'endReason' => state.endReason?.name,
       'isHost' => state.isHost,
       'canControl' => state.canControl,
+      'canSetMedia' => state.canSetMedia,
       'roomPositionMs' => party.roomPositionMs(),
       _ => fail('unknown state field $field'),
     };

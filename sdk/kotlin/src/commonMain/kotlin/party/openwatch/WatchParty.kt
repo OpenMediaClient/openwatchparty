@@ -114,13 +114,18 @@ public class WatchParty<T> internal constructor(
     private var room: Room? = null
 
     private var epoch = 0L
+    private var holdRev: Long? = null // the hold revision of the last snapshot processed (SDK.md §8)
     private var media: Media? = null
     /** The descriptor of this party's last `setMedia`, and the choice for it: the app's file (SDK.md §9.1). */
     private var own: OwnMedia<T>? = null
     /** The current epoch holds the party's own media, as decided when it started (SDK.md §9.1). */
     private var ownEpoch = false
-    /** The text of this party's `setMedia` while it is pending (SDK.md §10.2), to send again after a resume (§14). */
+    /** The text of this party's `setMedia` in flight (SDK.md §10.2), to send again after a resume (§14). */
     private var pendingSetMedia: String? = null
+    /** The latest `setMedia` called while one was in flight, sent once that is answered (SDK.md §10.2). */
+    private var waitingSetMedia: SetMediaCall<T>? = null
+    /** A `clearMedia` followed the `setMedia` in flight, so a resume doesn't send it again (SDK.md §14). */
+    private var setMediaCleared = false
 
     private var match: Match? = null
     private var choice: Candidate<T>? = null
@@ -151,11 +156,26 @@ public class WatchParty<T> internal constructor(
     private var attachedRef: T? = null
     private var away = false
     private var bound = false
+
+    /** Counts the bindings, so a command's late outcome can tell whether the binding it ran under still holds. */
+    private var binding = 0
     /** The bound adapter refused to start: a `play` the SDK issued threw and it read paused (SDK.md §10.2). */
     private var blocked = false
-    private var appliedRate = 1.0
+
+    /** The rate last set successfully on the bound adapter, or null when unknown (SDK.md §10.2). */
+    private var appliedRate: Double? = null
     private var nudging = false
+
+    /** The last setRate started on the attached adapter was a nudge, so its release restores the rate (SDK.md §11.2). */
+    private var nudged = false
     private var lastSeekAtMs: Long? = null
+    /** How long the last SDK seek on this adapter took (SDK.md §11.1). */
+    private var seekTookMs: Long? = null
+
+    /** How long the last SDK play on this adapter took (SDK.md §11.1). */
+    private var playTookMs: Long? = null
+    private var catchingUp = false
+    private var catchUps = 0L
     private var playerState = PlayerState.IDLE
     /** The adapters with a command queued or running, each with its own lane (SDK.md §11.1). */
     private val lanes = mutableListOf<Lane>()
@@ -167,6 +187,12 @@ public class WatchParty<T> internal constructor(
 
     private var holdTimer: Job? = null
     private var holdRe: String? = null
+
+    /** Which accepted snapshot answers the held command (SDK.md §12). */
+    private var holdAnswers: ((Room) -> Boolean)? = null
+
+    /** This party sent `play` since the held command, so the play's answer ends the hold too (SDK.md §12). */
+    private var holdPlayed = false
 
     // -- Status -------------------------------------------------------------------------------------------------------
 
@@ -180,6 +206,12 @@ public class WatchParty<T> internal constructor(
     private var startJob: Job? = null
     private var startResult: CompletableDeferred<*>? = null
     private var startSent = false
+
+    /**
+     * Attempts that sent `create`, `join` or `resume` and outlived their session: each waits for its answer to leave a
+     * room it joined, and [close] ends the party's scope only after them (SDK.md §7.2, §14).
+     */
+    private val answering = mutableListOf<Job>()
 
     // -- Create and join ----------------------------------------------------------------------------------------------
 
@@ -331,7 +363,7 @@ public class WatchParty<T> internal constructor(
     private fun cancelAttempt() {
         val job = startJob
         val result = startResult
-        if (!startSent) job?.cancel()
+        if (startSent) job?.let(::keepAnswering) else job?.cancel()
         resetSession()
         connection = Connection.IDLE
         publish()
@@ -417,7 +449,8 @@ public class WatchParty<T> internal constructor(
         link.onMessage = { m ->
             when {
                 done.isCompleted -> handle(link, m)
-                joined != null -> later += m
+                // After `joined` the connection is the participant's: a `closed` ends the party at once (SDK.md §14).
+                joined != null -> if (m is In.Closed) done.completeExceptionally(Ending(closedReason(m))) else later += m
                 m is In.Joined -> {
                     joined = m
                     finish()
@@ -432,7 +465,13 @@ public class WatchParty<T> internal constructor(
         }
         link.onPong = { finish() }
         link.onClosed = { code ->
-            if (!done.isCompleted) done.completeExceptionally(PartyException(PartyException.UNREACHABLE, "connection closed ($code)"))
+            done.completeExceptionally(
+                if (joined != null && code == CLOSE_REPLACED) {
+                    Ending(EndReason.REPLACED)
+                } else {
+                    PartyException(PartyException.UNREACHABLE, "connection closed ($code)")
+                },
+            )
         }
         val check: () -> Unit = { finish() }
         if (needClock != null) resumeCheck = check
@@ -460,6 +499,8 @@ public class WatchParty<T> internal constructor(
         this.link = link
         startSent = true
         var code = ""
+        // A member follows the room only with relay time: this link needs a sample in time (SDK.md §7.1).
+        link.requireSample(Owp.CONNECT_TIMEOUT_MS)
         try {
             admit(link, text, type, needClock = null) { joined ->
                 code = joined.code
@@ -492,21 +533,35 @@ public class WatchParty<T> internal constructor(
         link.onPong = {}
         link.onClosed = { code -> linkClosed(link, code) }
         room = joined.room
+        holdRev = joined.holdRev
         connection = Connection.CONNECTED
         resumeWindow?.cancel()
         resumeWindow = null
         if (resumed && previous != null) participantEvents(previous, joined.room)
-        if (!resumed || joined.room.epoch != epoch) {
-            pendingSetMedia = null
-            newEpoch(joined.room.epoch, joined.media)
+        // A relay restored from an older state can reuse the epoch number for other media, null included (SDK.md §14).
+        val starts = !resumed || joined.room.epoch != epoch || joined.media != media
+        // A new epoch with the descriptor in flight answers it, and a waiting one is in flight next. Otherwise it never
+        // reached the room, or a clear followed it. After a clear it isn't sent again, and a waiting one, made after
+        // the clear, is in flight in its place. Otherwise a media setter sends it again and a waiting one keeps waiting;
+        // anyone else gives both up (SDK.md §10.2, §14). Either goes out after the status.
+        var next: SetMediaCall<T>? = null
+        if (pendingSetMedia != null) {
+            val setter = isMediaSetter()
+            val answered = starts && joined.media != null && joined.media == own?.media
+            if (answered || setMediaCleared) {
+                next = takeWaitingSetMedia()
+                pendingSetMedia = next?.text
+            } else if (!setter) {
+                pendingSetMedia = null
+                waitingSetMedia = null
+            }
         }
-        // A `setMedia` still pending never reached the room: as host the party sends it again after the status, else
-        // it gives it up (SDK.md §14).
-        val resend = pendingSetMedia?.takeIf { joined.room.participants.any { it.peerId == joined.peerId && it.host } }
-        if (resend == null && pendingSetMedia != null) {
-            pendingSetMedia = null
-            rebind()
+        if (starts) newEpoch(joined.room.epoch, joined.media) else rebind()
+        if (next != null) {
+            own = next.own
+            setMediaCleared = false
         }
+        val resend = pendingSetMedia
         lastStatus = null
         lastStatusAtMs = null
         statusTimer?.cancel()
@@ -534,13 +589,7 @@ public class WatchParty<T> internal constructor(
             is In.Error -> refused(message)
             is In.Closed -> {
                 link.close(1000)
-                end(
-                    when (message.reason) {
-                        "kicked" -> EndReason.KICKED
-                        "expired" -> EndReason.EXPIRED
-                        else -> EndReason.ENDED
-                    },
-                )
+                end(closedReason(message))
             }
             is In.Joined, is In.Pong, In.MalformedJoined -> {}
         }
@@ -563,9 +612,16 @@ public class WatchParty<T> internal constructor(
             return
         }
         room = next
+        holdRev = message.holdRev
         if (starts) {
-            pendingSetMedia = null
+            // Only an epoch of this party's own `setMedia` answers the one in flight: a clear's has null media, another
+            // host's their action. It is checked against the descriptor in flight before a waiting one goes out.
+            val answers = pendingSetMedia != null && message.media != null &&
+                message.action?.kind == "media" && message.action.by == peerId
+            val waiting = if (answers) takeWaitingSetMedia() else null
+            if (answers) pendingSetMedia = waiting?.text
             newEpoch(next.epoch, message.media)
+            waiting?.let(::sendSetMedia)
         }
         if (previous != null) participantEvents(previous, next)
         val action = message.action
@@ -579,7 +635,12 @@ public class WatchParty<T> internal constructor(
                     room = next,
                 ),
             )
-            endHold()
+            // Only this party's own action of the held command's kind, with its value, answers it (SDK.md §12).
+            if (action.by == peerId &&
+                ((action.kind == holdRe && holdAnswers?.invoke(next) == true) || (action.kind == "play" && holdPlayed))
+            ) {
+                endHold()
+            }
         }
         updatePlayer()
         publish()
@@ -596,15 +657,20 @@ public class WatchParty<T> internal constructor(
 
     private fun refused(error: In.Error) {
         val exception = PartyException(error.code, error.message, error.re)
-        if (error.re != null && error.re == holdRe) endHold()
+        if (error.re != null && (error.re == holdRe || (error.re == "play" && holdPlayed))) endHold()
         if (error.re == "setMedia" && pendingSetMedia != null) {
-            // The binding rule, then a step (SDK.md §10.2).
-            pendingSetMedia = null
-            rebind()
-            updatePlayer()
-            publish()
-            requestStatus()
-            step()
+            val waiting = takeWaitingSetMedia()
+            if (waiting != null) {
+                sendSetMedia(waiting)
+            } else {
+                // The binding rule, then a step (SDK.md §10.2).
+                pendingSetMedia = null
+                rebind()
+                updatePlayer()
+                publish()
+                requestStatus()
+                step()
+            }
         }
         if (error.re != "create" && error.re != "join" && error.re != "resume") _events.tryEmit(PartyEvent.Error(exception))
     }
@@ -822,7 +888,7 @@ public class WatchParty<T> internal constructor(
     /**
      * Tells the party that the user's [player] has the file [ref] open.
      *
-     * [ref] is normally `state.choice.ref` as published. As host, it can also be the `ref` passed to [setMedia].
+     * [ref] is normally `state.choice.ref` as published. After [setMedia], it can also be the `ref` passed to it.
      *
      * The party follows the room on the player, which is called binding it (SDK.md §10.2). It binds the player whenever
      * all of these hold, and it re-checks them on every change:
@@ -834,7 +900,8 @@ public class WatchParty<T> internal constructor(
      * So attach once per file the player opens. A file opened for a choice that has since changed stays unbound.
      *
      * Attaching another adapter releases the attached one, as [detachPlayer] does. Attaching the same adapter again
-     * replaces its ref and keeps its queued commands.
+     * with the same ref keeps its queued commands. With another ref it drops those that haven't started, since they
+     * were for the old file.
      *
      * Attaching works while the party is idle or ended too. The adapter stays attached into the session that the next
      * [create] or [join] starts, also when that attempt fails. The party's end releases the adapter, so an app whose
@@ -844,6 +911,12 @@ public class WatchParty<T> internal constructor(
         val old = adapter
         if (player !== old) {
             release()
+            lastSeekAtMs = null
+            seekTookMs = null
+            playTookMs = null
+        } else if (ref != attachedRef) {
+            // The player holds another file now: what was queued for the old one never runs on it (SDK.md §10.2).
+            lane(player)?.queue?.removeAll { !it.restore }
             lastSeekAtMs = null
         }
         adapter = player
@@ -863,8 +936,8 @@ public class WatchParty<T> internal constructor(
      * Without [player], this releases the attached adapter. With [player], it does so only when [player] is the one
      * attached. Otherwise nothing changes.
      *
-     * A released adapter's commands that haven't started are dropped. If the SDK was nudging the adapter, the adapter
-     * gets the room's rate back once (SDK.md §11.2).
+     * A released adapter's commands that haven't started are dropped. If the last setRate that started on the adapter
+     * was the SDK's nudge, the adapter gets the room's rate back once (SDK.md §11.2).
      *
      * @return a job that completes once no released adapter has a command queued or running, or at once when none
      *   has. It never fails. Join it before disposing of the player.
@@ -914,11 +987,31 @@ public class WatchParty<T> internal constructor(
     private fun bind() {
         val player = adapter ?: return
         bound = true
+        binding++
         nudging = false
-        val rate = room?.rate ?: 1.0
-        appliedRate = rate
-        if (player.canSetRate) command(player) { setRate(rate) }
+        endCatchUp()
+        appliedRate = null
+        if (player.canSetRate) applyRate(player, room?.rate ?: 1.0)
         step()
+    }
+
+    /**
+     * Queues a setRate on the bound [player]. While its binding holds, the rate becomes the applied rate when the call
+     * returns, and the applied rate is unknown when it throws (SDK.md §10.2). Whether it is a [nudge] counts once it
+     * starts (SDK.md §11.2).
+     */
+    private fun applyRate(player: PlayerAdapter, rate: Double, nudge: Boolean = false) {
+        val issued = binding
+        command(player) {
+            if (adapter === player) nudged = nudge
+            try {
+                setRate(rate)
+            } catch (e: Throwable) {
+                if (issued == binding) appliedRate = null
+                throw e
+            }
+            if (issued == binding) appliedRate = rate
+        }
     }
 
     /** Unbinding never touches the adapter's queued commands; it ends blocked (SDK.md §10.2). */
@@ -926,21 +1019,29 @@ public class WatchParty<T> internal constructor(
         bound = false
         blocked = false
         nudging = false
+        endCatchUp()
         playTimer?.cancel()
         playTimer = null
     }
 
+    private fun endCatchUp() {
+        catchingUp = false
+        catchUps = 0
+    }
+
     /**
-     * Releases the attached adapter (SDK.md §11.2): its commands that haven't started are dropped, and while nudging it
-     * gets the room's rate back once, as the rate is now. Its lane runs out on its own; nothing else reaches it.
+     * Releases the attached adapter (SDK.md §11.2): its commands that haven't started are dropped, and when the last
+     * setRate that started on it was a nudge it gets the room's rate back once, as the rate is now. Its lane runs out on
+     * its own; nothing else reaches it.
      */
     private fun release() {
         val player = adapter ?: return
         lane(player)?.queue?.removeAll { !it.restore }
-        if (nudging) {
+        if (nudged && player.canSetRate) {
             val rate = room?.rate ?: 1.0
             command(player, restore = true) { setRate(rate) }
         }
+        nudged = false
         unbind()
         adapter = null
         attachedRef = null
@@ -981,16 +1082,18 @@ public class WatchParty<T> internal constructor(
         lane.queue.addLast(command)
         lanes += lane
         scope.launch {
+            var seeked = false
             try {
                 while (true) {
                     val next = lane.queue.removeFirstOrNull() ?: break
                     lane.running = next
+                    seeked = seeked || next.seek
                     try {
                         next.run(player)
-                    } catch (e: CancellationException) {
-                        throw e
                     } catch (e: Exception) {
-                        // Undone by the next step.
+                        // Undone by the next step. A cancellation of the adapter's own, such as its own timeout, is a
+                        // failed command too; only the lane's own cancellation ends the lane.
+                        if (e is CancellationException) currentCoroutineContext().ensureActive()
                     } finally {
                         lane.running = null
                     }
@@ -1003,7 +1106,8 @@ public class WatchParty<T> internal constructor(
             updatePlayer()
             publish()
             requestStatus()
-            if (stepWanted) {
+            // A finished seek steps at once, so a catch-up starts on time (SDK.md §11.1).
+            if (stepWanted || seeked) {
                 stepWanted = false
                 step()
             }
@@ -1027,9 +1131,17 @@ public class WatchParty<T> internal constructor(
         }
     }
 
+    /**
+     * Queues an SDK seek and times it (SDK.md §11.1): a seek that returns while no later SDK seek was issued, on the
+     * attached adapter, sets the seek duration.
+     */
     private fun seekCommand(player: PlayerAdapter, positionMs: Long) {
-        lastSeekAtMs = clock.nowMs()
-        command(player, seek = true) { seek(positionMs) }
+        val at = clock.nowMs()
+        lastSeekAtMs = at
+        command(player, seek = true) {
+            seek(positionMs)
+            if (this === adapter && lastSeekAtMs == at) seekTookMs = clock.nowMs() - at
+        }
     }
 
     /** A seek the SDK issued on [player] is queued or running. */
@@ -1057,6 +1169,8 @@ public class WatchParty<T> internal constructor(
             stepWanted = true
             return
         }
+        // Without rate control the player's rate is unknown, so the step sets it once the adapter can (SDK.md §10.2).
+        if (!player.canSetRate) appliedRate = null
         val out = reconcile(
             StepInput(
                 phase = room.phase,
@@ -1075,25 +1189,36 @@ public class WatchParty<T> internal constructor(
                 appliedRate = appliedRate,
                 nudging = nudging,
                 sinceSeekMs = lastSeekAtMs?.let { clock.nowMs() - it },
+                seekTookMs = seekTookMs,
+                playTookMs = playTookMs,
+                catchingUp = catchingUp,
+                catchUps = catchUps,
             ),
         )
         nudging = out.nudging
+        catchingUp = out.catchingUp
+        catchUps = out.catchUps
         playTimer?.cancel()
         playTimer = out.playInMs?.let { scope.after(it) { step() } }
         for (action in out.actions) {
             when (action) {
                 StepAction.Pause -> command(player) { pause() }
-                is StepAction.SetRate -> {
-                    appliedRate = action.rate
-                    command(player) { setRate(action.rate) }
-                }
+                // A nudging step's setRate is the nudge rate (SDK.md §11.2).
+                is StepAction.SetRate -> applyRate(player, action.rate, out.nudging)
                 is StepAction.Seek -> seekCommand(player, action.positionMs)
-                StepAction.Play -> command(player) {
-                    try {
-                        play()
-                    } catch (e: Exception) {
-                        if (e is CancellationException) currentCoroutineContext().ensureActive()
-                        refusedToPlay(this, e)
+                StepAction.Play -> {
+                    val issued = binding
+                    command(player) {
+                        // Timed from the call to its return: a play that returns while its binding holds sets the
+                        // play duration (SDK.md §11.1).
+                        val at = clock.nowMs()
+                        try {
+                            play()
+                            if (bound && issued == binding) playTookMs = clock.nowMs() - at
+                        } catch (e: Exception) {
+                            if (e is CancellationException) currentCoroutineContext().ensureActive()
+                            refusedToPlay(this, issued, e)
+                        }
                     }
                 }
             }
@@ -1104,9 +1229,12 @@ public class WatchParty<T> internal constructor(
         requestStatus()
     }
 
-    /** A `play` the SDK issued threw: the player refused to start when it still reads paused (SDK.md §10.2). */
-    private fun refusedToPlay(player: PlayerAdapter, error: Exception) {
-        if (blocked || player !== adapter || !bound || !player.paused || room?.phase != Phase.PLAYING) return
+    /**
+     * A `play` the SDK issued under [issued] threw: the player refused to start when that binding still holds and the
+     * player still reads paused (SDK.md §10.2).
+     */
+    private fun refusedToPlay(player: PlayerAdapter, issued: Int, error: Exception) {
+        if (blocked || !bound || issued != binding || !player.paused || room?.phase != Phase.PLAYING) return
         blocked = true
         updatePlayer()
         publish()
@@ -1116,13 +1244,14 @@ public class WatchParty<T> internal constructor(
 
     /** The player state of SDK.md §10.2. */
     private fun computePlayerState(): PlayerState {
-        if (media == null) return PlayerState.IDLE
+        val media = media ?: return PlayerState.IDLE
         if (match?.state == MatchState.UNAVAILABLE) return PlayerState.IDLE
         if (away) return PlayerState.IDLE
         val player = adapter
         val room = room
         if (!bound || player == null || room == null) return PlayerState.LOADING
-        if (!player.firstFrameShown || seeking(player)) return PlayerState.LOADING
+        // A catch-up lasts until the player starts (SDK.md §10.2).
+        if (!player.firstFrameShown || seeking(player) || catchingUp) return PlayerState.LOADING
         val now = link?.relayNow()
         // Without relay time the SDK can't place the player in a playing room (SDK.md §10.2).
         if (room.phase == Phase.PLAYING && now == null) return PlayerState.LOADING
@@ -1139,7 +1268,18 @@ public class WatchParty<T> internal constructor(
             val running = now != null && roomRunning(room.phase, room.atMs, now)
             return if (running && !held) PlayerState.BUFFERING else PlayerState.LOADING
         }
-        return PlayerState.READY
+        // Following the running room needs a seek first, whether or not the step has queued it yet.
+        val far = !held && now != null && farFromRoom(
+            room = room,
+            durationMs = media.durationMs,
+            nowMs = now,
+            offsetMs = offsetMs,
+            playerPositionMs = player.positionMs,
+            playerDurationMs = player.durationMs,
+            canSetRate = player.canSetRate,
+            seekAccuracyMs = player.accuracyMs(),
+        )
+        return if (far) PlayerState.LOADING else PlayerState.READY
     }
 
     private fun updatePlayer() {
@@ -1152,6 +1292,7 @@ public class WatchParty<T> internal constructor(
 
     private fun statusFields() = StatusFields(
         epoch = epoch,
+        holdRev = holdRev,
         player = playerState,
         match = if (media != null) match else null,
         offsetMs = offsetMs,
@@ -1159,8 +1300,8 @@ public class WatchParty<T> internal constructor(
     )
 
     /**
-     * Sends `status` when it changed (or [force]), at most one per 250 ms except the first for a new epoch, which goes
-     * out at once; never while reconnecting.
+     * Sends `status` when it changed (or [force]), at most one per 250 ms except the first for a new epoch or hold
+     * revision, which goes out at once; never while reconnecting.
      */
     private fun requestStatus(force: Boolean = false) {
         if (connection != Connection.CONNECTED) return
@@ -1170,7 +1311,7 @@ public class WatchParty<T> internal constructor(
         if (!changed && !force && !statusForced) return
         val lastAt = lastStatusAtMs
         val since = lastAt?.let { clock.nowMs() - it }
-        if (since == null || since >= Owp.STATUS_SPACING_MS || last?.epoch != fields.epoch) {
+        if (since == null || since >= Owp.STATUS_SPACING_MS || last?.epoch != fields.epoch || last?.holdRev != fields.holdRev) {
             sendStatus(fields)
         } else {
             if (force) statusForced = true
@@ -1200,6 +1341,8 @@ public class WatchParty<T> internal constructor(
     /** Asks the room to play, and the room starts everyone together. */
     public fun play() {
         requireController()
+        // The relay handles the held command before this play, so the play's answer ends the hold too (SDK.md §12).
+        if (holdRe != null) holdPlayed = true
         send(Out.play())
     }
 
@@ -1213,7 +1356,7 @@ public class WatchParty<T> internal constructor(
         val player = adapter?.takeIf { bound }
         val position = player?.let { wirePosition(it.positionMs) }
         player?.let { command(it) { pause() } }
-        hold("pause")
+        hold("pause") { true }
         send(Out.pause(position))
     }
 
@@ -1223,8 +1366,13 @@ public class WatchParty<T> internal constructor(
         if (positionMs < 0) throw PartyException(PartyException.INVALID_MESSAGE, "positionMs is negative")
         val roomPositionMs = wirePosition(positionMs)
         val player = adapter?.takeIf { bound }
-        player?.let { seekCommand(it, positionMs) }
-        hold("seek")
+        player?.let {
+            endCatchUp()
+            seekCommand(it, positionMs)
+        }
+        // The relay seeks to min(positionMs, durationMs) (SPEC.md §7.8).
+        val target = minOf(roomPositionMs, media?.durationMs ?: roomPositionMs)
+        hold("seek") { it.positionMs == target }
         send(Out.seek(roomPositionMs))
         // The queued local seek is an SDK seek: the player is `loading` until it has run (SDK.md §10.2 rule 5, §12).
         if (player != null) {
@@ -1249,11 +1397,8 @@ public class WatchParty<T> internal constructor(
     public fun setRate(rate: Double) {
         requireController()
         if (!(rate >= Owp.MIN_RATE && rate <= Owp.MAX_RATE)) throw PartyException(PartyException.INVALID_MESSAGE, "rate is outside 0.5–2.0")
-        adapter?.takeIf { bound && it.canSetRate }?.let { player ->
-            appliedRate = rate
-            command(player) { setRate(rate) }
-        }
-        hold("rate")
+        adapter?.takeIf { bound && it.canSetRate }?.let { applyRate(it, rate) }
+        hold("rate") { it.rate == rate }
         send(Out.rate(rate))
     }
 
@@ -1268,6 +1413,7 @@ public class WatchParty<T> internal constructor(
             throw PartyException(PartyException.INVALID_MESSAGE, "offsetMs is beyond ${Owp.MAX_OFFSET_MS} either way")
         }
         this.offsetMs = offsetMs
+        endCatchUp()
         updatePlayer()
         publish()
         requestStatus()
@@ -1275,43 +1421,89 @@ public class WatchParty<T> internal constructor(
     }
 
     /**
-     * Shares [media] with the room, as host.
+     * Shares [media] with the room, as a media setter: the host, or anyone while the room's media control is
+     * [Control.EVERYONE].
      *
-     * The room starts at [positionMs] of the host's own file. [ref] is the app's value that reopens that file.
+     * The room starts at [positionMs] of this party's own file. [ref] is the app's value that reopens that file.
+     *
+     * With [autoplay] false, the room loads [media] and then pauses at [positionMs] instead of playing once everyone
+     * is ready (SPEC.md §7.10).
      *
      * Whenever the room plays [media], also after this party hands over host, `state.choice` is a candidate with the
      * id `""`, [ref] and the descriptor's duration (SDK.md §9.1). The app opens it like any choice. A player already
      * attached with [ref] binds without reopening.
      *
      * The party keeps its own copy of [media], so changing the app's maps or JSON afterwards changes nothing.
+     *
+     * One `setMedia` is in flight at a time: a call before the relay answered the last one waits, and the latest such
+     * call goes out once it is answered (SDK.md §10.2).
      */
-    public fun setMedia(media: Media, ref: T, positionMs: Long = 0) {
+    public fun setMedia(media: Media, ref: T, positionMs: Long = 0, autoplay: Boolean = true) {
         requireMember()
-        requireHost()
+        requireMediaSetter()
         val shared = ownCopy(media)
         checkMedia(shared)?.let { throw PartyException(PartyException.INVALID_MESSAGE, it) }
         if (positionMs !in 0..Owp.MAX_INT) throw PartyException(PartyException.INVALID_MESSAGE, "positionMs is negative or beyond 2^53 − 1")
-        own = OwnMedia(shared, Candidate(id = "", ref = ref, durationMs = shared.durationMs))
-        val text = Out.setMedia(shared.toJson(), positionMs)
-        pendingSetMedia = text
+        val call = SetMediaCall(
+            OwnMedia(shared, Candidate(id = "", ref = ref, durationMs = shared.durationMs)),
+            Out.setMedia(shared.toJson(), positionMs, autoplay),
+        )
+        // One `setMedia` is in flight at a time: a further call waits for its answer (SDK.md §10.2).
+        if (pendingSetMedia != null) {
+            waitingSetMedia = call
+            return
+        }
+        sendSetMedia(call)
         rebind()
         updatePlayer()
         publish()
-        send(text)
         // Unbinding may change the reported player (SDK.md §10.3).
         requestStatus()
     }
 
+    /**
+     * Stops the media, as a media setter: the host, or anyone while the room's media control is [Control.EVERYONE].
+     *
+     * A [setMedia] waiting for the one in flight is dropped (SDK.md §10.2).
+     */
     public fun clearMedia() {
         requireMember()
-        requireHost()
+        requireMediaSetter()
+        waitingSetMedia = null
+        // A resume then doesn't send the one in flight again (SDK.md §14).
+        if (pendingSetMedia != null) setMediaCleared = true
         send(Out.clearMedia())
+    }
+
+    /** Sends [call] as the `setMedia` in flight, which is own media from now on (SDK.md §9.1, §10.2). */
+    private fun sendSetMedia(call: SetMediaCall<T>) {
+        own = call.own
+        pendingSetMedia = call.text
+        setMediaCleared = false
+        send(call.text)
+    }
+
+    /**
+     * Once the `setMedia` in flight is answered, takes the waiting one to send, or drops it when this party isn't a
+     * media setter in the snapshot (SDK.md §10.2).
+     */
+    private fun takeWaitingSetMedia(): SetMediaCall<T>? {
+        val waiting = waitingSetMedia
+        waitingSetMedia = null
+        return waiting?.takeIf { isMediaSetter() }
     }
 
     public fun setControl(mode: Control) {
         requireMember()
         requireHost()
         send(Out.setControl(mode))
+    }
+
+    /** Sets who may share and stop media, as host: the host alone, or everyone. */
+    public fun setMediaControl(mode: Control) {
+        requireMember()
+        requireHost()
+        send(Out.setMediaControl(mode))
     }
 
     public fun transferHost(peerId: String) {
@@ -1359,6 +1551,16 @@ public class WatchParty<T> internal constructor(
         }
     }
 
+    /** Whether the snapshot lists this party as host, or as a participant while media control is everyone. */
+    private fun isMediaSetter(): Boolean {
+        val me = room?.participants?.firstOrNull { it.peerId == peerId } ?: return false
+        return me.host || room?.mediaControl == Control.EVERYONE
+    }
+
+    private fun requireMediaSetter() {
+        if (!isMediaSetter()) throw PartyException(PartyException.FORBIDDEN, "only a media setter may do this")
+    }
+
     private fun requireController() {
         requireMember()
         if (media == null) throw PartyException(PartyException.INVALID_MESSAGE, "the room has no media")
@@ -1374,9 +1576,14 @@ public class WatchParty<T> internal constructor(
         }
     }
 
-    /** No step until the relay's `room` carries an action, it refuses the command, or 2 s pass (SDK.md §12). */
-    private fun hold(type: String) {
+    /**
+     * No step until the relay's `room` carries this party's action of [type] that [answers] accepts, it refuses the
+     * command, or 2 s pass (SDK.md §12).
+     */
+    private fun hold(type: String, answers: (Room) -> Boolean) {
         holdRe = type
+        holdAnswers = answers
+        holdPlayed = false
         holdTimer?.cancel()
         holdTimer = scope.after(Owp.COMMAND_HOLD_MS) { endHold() }
     }
@@ -1384,6 +1591,8 @@ public class WatchParty<T> internal constructor(
     private fun endHold() {
         if (holdRe == null) return
         holdRe = null
+        holdAnswers = null
+        holdPlayed = false
         holdTimer?.cancel()
         holdTimer = null
         step()
@@ -1402,7 +1611,6 @@ public class WatchParty<T> internal constructor(
         statusTimer = null
         heartbeat?.cancel()
         heartbeat = null
-        endHold()
         updatePlayer()
         publish()
         val myGeneration = generation
@@ -1447,6 +1655,10 @@ public class WatchParty<T> internal constructor(
                 } catch (e: Exception) {
                     // Any other failure is a failed attempt; nothing may escape this loop and the party's scope.
                     next.close(1000)
+                    if (e is Ending) {
+                        if (myGeneration == generation) end(e.reason)
+                        return@launch
+                    }
                     val code = (e as? PartyException)?.code
                     if (code == PartyException.RESUME_FAILED || code == PartyException.CLIENT_BLOCKED) {
                         if (myGeneration == generation) end(EndReason.LOST, e)
@@ -1504,14 +1716,13 @@ public class WatchParty<T> internal constructor(
      */
     public fun close(): Job {
         if (closed) return released()
-        val answering = startJob?.takeIf { connection == Connection.CONNECTING && startSent }
-        val resuming = reconnecting?.takeIf { connection == Connection.RECONNECTING && resumeSent }
         leave()
         release()
         closed = true
         // Released adapters' lanes run out first, a rate restore included (SDK.md §11.2).
         val done = released()
-        val waits = listOfNotNull(answering, resuming)
+        val waits = answering.filter { it.isActive }
+        answering.clear()
         if (waits.isEmpty() && done.isCompleted) {
             scope.cancel()
         } else {
@@ -1522,6 +1733,11 @@ public class WatchParty<T> internal constructor(
             }
         }
         return done
+    }
+
+    private fun keepAnswering(job: Job) {
+        answering.removeAll { !it.isActive }
+        answering += job
     }
 
     /** SDK.md §7.4: the end releases the adapter, while the room's rate is still known for a rate restore. */
@@ -1547,7 +1763,7 @@ public class WatchParty<T> internal constructor(
         tick = null
         // A resume attempt that sent `resume` waits for its answer, and a `joined` waiting for its clock leaves now.
         resumeCheck?.invoke()
-        if (!resumeSent) reconnecting?.cancel()
+        if (resumeSent) reconnecting?.let(::keepAnswering) else reconnecting?.cancel()
         resumeCheck = null
         reconnecting = null
         resumeSent = false
@@ -1559,6 +1775,7 @@ public class WatchParty<T> internal constructor(
         holdTimer?.cancel()
         holdTimer = null
         holdRe = null
+        holdAnswers = null
         statusTimer?.cancel()
         statusTimer = null
         heartbeat?.cancel()
@@ -1568,10 +1785,13 @@ public class WatchParty<T> internal constructor(
         resumeMessage = null
         room = null
         epoch = 0
+        holdRev = null
         media = null
         own = null
         ownEpoch = false
         pendingSetMedia = null
+        waitingSetMedia = null
+        setMediaCleared = false
         match = null
         choice = null
         mismatch = null
@@ -1579,6 +1799,9 @@ public class WatchParty<T> internal constructor(
         offsetMs = 0
         away = false
         lastSeekAtMs = null
+        seekTookMs = null
+        playTookMs = null
+        endCatchUp()
         stepWanted = false
         playerState = PlayerState.IDLE
         lastStatus = null
@@ -1612,4 +1835,17 @@ public class WatchParty<T> internal constructor(
 
     /** [media] as this party last sent it in `setMedia`, and [choice], the app's file for it. */
     private class OwnMedia<T>(val media: Media, val choice: Candidate<T>)
+
+    /** A `setMedia` call: [own] once sent, and the message [text]. */
+    private class SetMediaCall<T>(val own: OwnMedia<T>, val text: String)
+
+    /** A status 4000 or a `closed` after a resume attempt's `joined`: the party ends with [reason] (SDK.md §14). */
+    private class Ending(val reason: EndReason) : Exception()
+}
+
+/** The end reason of a `closed` (SDK.md §7.4). */
+private fun closedReason(message: In.Closed): EndReason = when (message.reason) {
+    "kicked" -> EndReason.KICKED
+    "expired" -> EndReason.EXPIRED
+    else -> EndReason.ENDED
 }

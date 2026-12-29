@@ -27,6 +27,10 @@
     "epoch": {
       "$ref": "common.schema.json#/$defs/nonNegInt"
     },
+    "holdRev": {
+      "description": "SPEC.md §12.3: the hold revision. A relay that predates it omits it.",
+      "$ref": "common.schema.json#/$defs/nonNegInt"
+    },
     "phase": {
       "enum": [
         "idle",
@@ -50,6 +54,13 @@
         "everyone"
       ]
     },
+    "mediaControl": {
+      "description": "SPEC.md §9.1, §11.3: who may send setMedia and clearMedia. A relay that predates it omits it.",
+      "enum": [
+        "host",
+        "everyone"
+      ]
+    },
     "locked": {
       "type": "boolean"
     },
@@ -59,6 +70,10 @@
         "$ref": "common.schema.json#/$defs/peerId"
       },
       "uniqueItems": true
+    },
+    "autoplay": {
+      "description": "SPEC.md §9.1: false while a wait set up by setMedia with autoplay false holds, and true otherwise. A relay that predates it omits it.",
+      "type": "boolean"
     },
     "participants": {
       "type": "array",
@@ -154,6 +169,27 @@
         "properties": {
           "waitingOn": {
             "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "phase"
+        ],
+        "properties": {
+          "phase": {
+            "not": {
+              "const": "waiting"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "autoplay": {
+            "const": true
           }
         }
       }

@@ -114,13 +114,20 @@ final class WatchParty<T> {
   String? _token;
   var _rev = 0;
   var _epoch = 0;
+  int? _holdRev; // the hold revision of the last snapshot processed, null when it had none (SDK.md §8)
   var _ownEpoch = false;
 
   /// The descriptor this party last sent in `setMedia`, with the app's ref for its file (SDK.md §9.1).
   ({Media media, T ref})? _own;
 
-  /// The `setMedia` message while it is pending (SDK.md §10.2): a reconnect may send it again (SDK.md §14).
+  /// The `setMedia` message in flight (SDK.md §10.2): a reconnect may send it again (SDK.md §14).
   Map<String, Object?>? _pendingSetMedia;
+
+  /// The latest `setMedia` called while one was in flight, sent once that is answered (SDK.md §10.2).
+  _SetMedia<T>? _waitingSetMedia;
+
+  /// A `clearMedia` followed the `setMedia` in flight, so a resume doesn't send it again (SDK.md §14).
+  var _setMediaCleared = false;
   Timer? _ticker;
 
   // Matching. [_matchGen] changes whenever matching is cancelled.
@@ -138,9 +145,22 @@ final class WatchParty<T> {
 
   /// The player refused to start (SDK.md §10.2).
   var _blocked = false;
-  var _appliedRate = 1.0;
+
+  /// The rate last set successfully on the bound adapter, or null when unknown (SDK.md §10.2).
+  double? _appliedRate;
   var _nudging = false;
+
+  /// The last setRate started on the attached adapter was a nudge, so its release restores the rate (SDK.md §11.2).
+  var _nudged = false;
   int? _lastSeekAt;
+
+  /// How long the last SDK seek on this adapter took (SDK.md §11.1).
+  int? _seekTookMs;
+
+  /// How long the last SDK play on this adapter took (SDK.md §11.1).
+  int? _playTookMs;
+  var _catchingUp = false;
+  var _catchUps = 0;
   var _stepWanted = false;
   Timer? _playTimer;
 
@@ -151,9 +171,13 @@ final class WatchParty<T> {
   final Set<_Lane> _released = {};
   final List<Completer<void>> _releaseWaiters = [];
 
-  // The command hold (SDK.md §12).
+  // The command hold (SDK.md §12): the command's type, and which accepted snapshot answers it.
   Timer? _holdTimer;
   String? _holdRe;
+  bool Function(Room room)? _holdAnswers;
+
+  /// This party sent `play` since the held command, so the play's answer ends the hold too (SDK.md §12).
+  var _holdPlayed = false;
 
   // Status (SDK.md §10.3).
   _StatusKey? _lastStatus;
@@ -390,6 +414,8 @@ final class WatchParty<T> {
     };
     attempt.answering(conn);
     conn.send(message);
+    // A member follows the room only with relay time: this connection needs a sample in time (SDK.md §7.1).
+    conn.requireSample(_connectTimeout);
     unawaited(answer.future.then((reply) {
       if (!attempt.isCancelled) return;
       if (reply.map['type'] == 'joined') conn.send(const {'type': 'leave'});
@@ -442,27 +468,45 @@ final class WatchParty<T> {
     _peerId = joined.peerId;
     _token = joined.token;
     _room = joined.room;
+    _holdRev = joined.holdRev;
     _rev = joined.room.rev;
     _connection = Connection.connected;
-    _clearHold();
     _lastStatus = null;
     _lastStatusAt = null;
-    final newEpoch = !resumed || joined.room.epoch != _epoch;
+    // A relay restored from an older state can reuse the epoch number for other media, null included (SDK.md §14).
+    final newEpoch = !resumed || joined.room.epoch != _epoch || joined.media != _media;
     _epoch = joined.room.epoch;
-    if (newEpoch) _newEpoch(joined.media);
-    // A `setMedia` still pending after a same-epoch resume never reached the room (SDK.md §14): as host the party
-    // sends it again after the status, else it stops being pending.
-    final pending = _pendingSetMedia;
-    final hosting = joined.room.participant(joined.peerId)?.host ?? false;
-    if (pending != null && !hosting) {
-      _pendingSetMedia = null;
+    // A new epoch with the descriptor in flight answers it, and a waiting one is in flight next. Otherwise it never
+    // reached the room, or a clear followed it. After a clear it isn't sent again, and a waiting one, made after the
+    // clear, is in flight in its place. Otherwise a media setter sends it again and a waiting one keeps waiting;
+    // anyone else drops both (SDK.md §10.2, §14). Either goes out after the status.
+    _SetMedia<T>? next;
+    if (_pendingSetMedia != null) {
+      final setter = _setsMedia(joined.room, joined.peerId);
+      final answered = newEpoch && joined.media != null && joined.media == _own?.media;
+      if (answered || _setMediaCleared) {
+        next = _takeWaitingSetMedia();
+        _pendingSetMedia = next?.message;
+      } else if (!setter) {
+        _pendingSetMedia = null;
+        _waitingSetMedia = null;
+      }
+    }
+    if (newEpoch) {
+      _newEpoch(joined.media);
+    } else {
       _rebind();
     }
+    if (next != null) {
+      _own = (media: next.media, ref: next.ref);
+      _setMediaCleared = false;
+    }
+    final send = _pendingSetMedia;
     _participantEvents(previous, joined.room);
     _relays.connected();
     _step();
     _refresh();
-    if (pending != null && hosting) conn.send(pending);
+    if (send != null) conn.send(send);
   }
 
   // ---------------------------------------------------------------------------------------------------------------
@@ -474,9 +518,9 @@ final class WatchParty<T> {
     try {
       switch (message.map['type']) {
         case 'room':
-          final (:room, :action) = parseRoomMessage(message.map);
+          final (:room, :holdRev, :action) = parseRoomMessage(message.map);
           if (room.rev <= _rev) return;
-          if (room.epoch == _epoch) return _acceptRoom(room, action);
+          if (room.epoch == _epoch) return _acceptRoom(room, holdRev, action);
           final Media? media;
           try {
             media = _receivedMedia(message);
@@ -487,17 +531,11 @@ final class WatchParty<T> {
                 const PartyException(ErrorCode.invalidMessage, 'the relay sent a new epoch without valid media'));
             return;
           }
-          _acceptRoom(room, action, newEpoch: (media: media));
+          _acceptRoom(room, holdRev, action, newEpoch: (media: media));
         case 'error':
           if (_relayError(message) case final error?) _onRefusal(error);
         case 'closed':
-          final reason = message.map['reason'];
-          if (reason is! String || reason.isEmpty) return;
-          _end(switch (reason) {
-            'kicked' => EndReason.kicked,
-            'expired' => EndReason.expired,
-            _ => EndReason.ended,
-          });
+          if (_closedReason(message) case final reason?) _end(reason);
       }
     } on Object {
       // A malformed `room` is dropped (SDK.md §8). Nothing thrown while handling a relay message reaches the app's
@@ -507,14 +545,29 @@ final class WatchParty<T> {
 
   /// An accepted `room`: the snapshot replaces the last one; a new epoch, with [newEpoch]'s media, starts before the
   /// snapshot is handled (SDK.md §8).
-  void _acceptRoom(Room room, RoomAction? action, {({Media? media})? newEpoch}) {
+  void _acceptRoom(Room room, int? holdRev, RoomAction? action, {({Media? media})? newEpoch}) {
     final previous = _room;
     _room = room;
+    _holdRev = holdRev;
     _rev = room.rev;
-    if (action != null) _clearHold();
+    // Only this party's own action of the held command's kind, with its value, answers it (SDK.md §12).
+    final answers = _holdAnswers;
+    if (action != null &&
+        answers != null &&
+        action.by == _peerId &&
+        ((action.kind == _holdRe && answers(room)) || (action.kind == 'play' && _holdPlayed))) {
+      _clearHold();
+    }
     if (newEpoch != null) {
       _epoch = room.epoch;
+      // Only an epoch of this party's own `setMedia` answers the one in flight: a clear's has null media, another
+      // host's their action. It is checked against the descriptor in flight before a waiting one goes out.
+      final answers =
+          _pendingSetMedia != null && newEpoch.media != null && action?.kind == 'media' && action?.by == _peerId;
+      final waiting = answers ? _takeWaitingSetMedia() : null;
+      if (answers) _pendingSetMedia = waiting?.message;
       _newEpoch(newEpoch.media);
+      if (waiting != null) _sendSetMedia(waiting);
     }
     _participantEvents(previous, room);
     if (action != null) {
@@ -545,10 +598,15 @@ final class WatchParty<T> {
 
   void _onRefusal(PartyException error) {
     if (error.re == 'setMedia' && _pendingSetMedia != null) {
-      _pendingSetMedia = null;
-      _rebind();
+      final waiting = _takeWaitingSetMedia();
+      if (waiting != null) {
+        _sendSetMedia(waiting);
+      } else {
+        _pendingSetMedia = null;
+        _rebind();
+      }
     }
-    if (_holdTimer != null && error.re == _holdRe) _clearHold();
+    if (_holdTimer != null && (error.re == _holdRe || (error.re == 'play' && _holdPlayed))) _clearHold();
     _emit(ErrorEvent(error));
     _step();
     _refresh();
@@ -604,6 +662,8 @@ final class WatchParty<T> {
     final answer = Completer<JsonObject?>();
     final sampled = _resumeSampled = Completer<bool>();
     final early = <JsonObject>[];
+    // After `joined` the connection is the participant's: a status 4000 or a `closed` ends the party (SDK.md §14).
+    EndReason? ending;
     final timer = Timer(_connectTimeout, () {
       if (!answer.isCompleted) answer.complete(null);
       if (!sampled.isCompleted) sampled.complete(false);
@@ -612,7 +672,13 @@ final class WatchParty<T> {
       ..onMessage = (message) {
         final kind = message.map['type'];
         if (answer.isCompleted) {
-          early.add(message);
+          final reason = _closedReason(message);
+          if (reason == null) {
+            early.add(message);
+          } else {
+            ending ??= reason;
+            if (!sampled.isCompleted) sampled.complete(false);
+          }
         } else if (kind == 'joined' ||
             (kind == 'error' && message.map['re'] == 'resume' && _relayError(message) != null)) {
           answer.complete(message);
@@ -621,7 +687,8 @@ final class WatchParty<T> {
       ..onPong = () {
         if (conn.clock.best != null && !sampled.isCompleted) sampled.complete(true);
       }
-      ..onDrop = (_) {
+      ..onDrop = (code) {
+        if (answer.isCompleted && code == RelayConnection.replacedCloseCode) ending ??= EndReason.replaced;
         if (!answer.isCompleted) answer.complete(null);
         if (!sampled.isCompleted) sampled.complete(false);
       }
@@ -639,6 +706,10 @@ final class WatchParty<T> {
     _resumeSampled = null;
     if (!ok) {
       conn.close();
+      if (ending case final reason?) {
+        _end(reason);
+        return;
+      }
       if (reply != null && reply.map['type'] == 'error') {
         final error = _relayError(reply)!;
         if (error.code == ErrorCode.resumeFailed || error.code == ErrorCode.clientBlocked) {
@@ -672,7 +743,6 @@ final class WatchParty<T> {
   /// SDK.md §9.1: the media of a new epoch, checked on receipt.
   void _newEpoch(Media? media) {
     _cancelMatching();
-    _pendingSetMedia = null;
     _offsetMs = 0;
     _choice = null;
     _mismatch = null;
@@ -887,7 +957,7 @@ final class WatchParty<T> {
 
   /// Attaches the app's [player], which has the file of [ref] open.
   ///
-  /// [ref] is normally the ref of [PartyState.choice]. As host, it can also be the ref passed to [setMedia].
+  /// [ref] is normally the ref of [PartyState.choice]. After [setMedia], it can also be the ref passed to it.
   ///
   /// The SDK commands the player only while all of these hold:
   ///
@@ -896,7 +966,8 @@ final class WatchParty<T> {
   /// - No [setMedia] of this party is pending.
   ///
   /// A later choice with the same ref is followed without another attach. Attach again after opening another file. If
-  /// this adapter is already attached, only its ref changes.
+  /// this adapter is already attached, its ref changes. With another ref, its queued commands that haven't started are
+  /// dropped, since they were for the old file.
   ///
   /// Attaching works outside a room too. An adapter attached while idle or after [EndedEvent] is followed in the
   /// session that the next [create] or [join] starts. The party's end releases the adapter, so if the player keeps its
@@ -907,11 +978,18 @@ final class WatchParty<T> {
     final _Lane lane;
     if (previous != null && identical(previous.adapter, player)) {
       lane = previous;
+      if (ref != _attached!.ref) {
+        // The player holds another file now: what was queued for the old one never runs on it (SDK.md §10.2).
+        _dropWaiting(lane);
+        _lastSeekAt = null;
+      }
     } else {
       if (previous != null) _release(previous);
       _unbind();
-      // The seek cooldown belongs to the adapter: only another one starts without it (SDK.md §11.2).
+      // The seek cooldown and the durations belong to the adapter: only another one starts without them (SDK.md §11).
       _lastSeekAt = null;
+      _seekTookMs = null;
+      _playTookMs = null;
       lane = _lanes[player] ??= _Lane(player);
       if (_released.remove(lane)) _settleReleased();
     }
@@ -980,22 +1058,53 @@ final class WatchParty<T> {
     _bound = true;
     _binding++;
     _nudging = false;
-    _appliedRate = 1.0;
+    _endCatchUp();
+    _appliedRate = null;
     final room = _room;
-    if (room != null && lane.adapter.canSetRate) {
-      final rate = room.rate;
-      _appliedRate = rate;
-      _command(lane, (p) => p.setRate(rate));
-    }
+    if (room != null && lane.adapter.canSetRate) _applyRate(lane, room.rate);
     _step();
+  }
+
+  /// Queues a setRate on [lane]'s bound adapter. While its binding holds, the rate becomes the applied rate when the
+  /// call returns, and the applied rate is unknown when it throws (SDK.md §10.2). Whether it is a [nudge] counts once
+  /// it starts (SDK.md §11.2).
+  void _applyRate(_Lane lane, double rate, {bool nudge = false}) {
+    final binding = _binding;
+    _command(lane, (p) async {
+      if (identical(_attached?.lane, lane)) _nudged = nudge;
+      try {
+        await p.setRate(rate);
+      } on Object {
+        if (binding == _binding) _appliedRate = null;
+        rethrow;
+      }
+      if (binding == _binding) _appliedRate = rate;
+    });
   }
 
   void _unbind() {
     _bound = false;
     _blocked = false;
     _nudging = false;
+    _endCatchUp();
     _playTimer?.cancel();
     _playTimer = null;
+  }
+
+  void _endCatchUp() {
+    _catchingUp = false;
+    _catchUps = 0;
+  }
+
+  /// Queues an SDK seek and times it (SDK.md §11.1): a seek that returns while no later SDK seek was issued, on the
+  /// attached adapter, sets the seek duration.
+  void _seekCommand(_Lane lane, int positionMs) {
+    final at = _nowMs();
+    _lastSeekAt = at;
+    _command(lane, (p) async {
+      await p.seek(positionMs);
+      if (identical(lane, _attached?.lane) && _lastSeekAt == at) _seekTookMs = _nowMs() - at;
+    }, seek: true);
   }
 
   /// The pause of a new epoch of other media or none (SDK.md §9.1), queued behind the attached adapter's commands.
@@ -1004,16 +1113,14 @@ final class WatchParty<T> {
     if (lane != null) _command(lane, (p) => p.pause());
   }
 
-  /// The SDK leaves [lane]'s adapter (SDK.md §11.2): its commands that haven't started are dropped, and one the SDK
-  /// was nudging gets the room's rate as it is now, once. That command runs even after [close].
+  /// The SDK leaves [lane]'s adapter (SDK.md §11.2): its commands that haven't started are dropped, and one whose last
+  /// started setRate was a nudge gets the room's rate as it is now, once. That command runs even after [close].
   void _release(_Lane lane) {
-    for (final command in lane.waiting) {
-      lane.pending--;
-      if (command.seek) lane.seeks--;
-    }
-    lane.waiting.clear();
+    _dropWaiting(lane);
+    final nudged = _nudged;
+    _nudged = false;
     final room = _room;
-    if (_bound && _nudging && room != null && lane.adapter.canSetRate) {
+    if (nudged && room != null && lane.adapter.canSetRate) {
       final rate = room.rate;
       _command(lane, (p) => p.setRate(rate), keep: true);
     }
@@ -1022,6 +1129,15 @@ final class WatchParty<T> {
     } else {
       _lanes.remove(lane.adapter);
     }
+  }
+
+  /// Drops [lane]'s commands that haven't started, except a restore (SDK.md §10.2, §11.2).
+  void _dropWaiting(_Lane lane) {
+    for (final command in lane.waiting) {
+      lane.pending--;
+      if (command.seek) lane.seeks--;
+    }
+    lane.waiting.clear();
   }
 
   /// Completes once no released adapter has a command queued or running; at once when none has.
@@ -1055,7 +1171,10 @@ final class WatchParty<T> {
         // Ignored: the adapter reports its own failures.
       } finally {
         lane.pending--;
-        if (seek) lane.seeks--;
+        if (seek) {
+          lane.seeks--;
+          lane.seeked = true;
+        }
         if (lane.pending == 0) _laneIdle(lane);
       }
     });
@@ -1064,8 +1183,11 @@ final class WatchParty<T> {
   /// [lane] ran its last command: the attached adapter takes the step requested meanwhile, and a released one stops
   /// holding [detachPlayer] and [close].
   void _laneIdle(_Lane lane) {
+    final seeked = lane.seeked;
+    lane.seeked = false;
     if (identical(lane, _attached?.lane)) {
-      if (_stepWanted) {
+      // A finished seek steps at once, so a catch-up starts on time (SDK.md §11.1).
+      if (_stepWanted || seeked) {
         _stepWanted = false;
         _step();
       }
@@ -1099,6 +1221,8 @@ final class WatchParty<T> {
     final adapter = lane.adapter;
     final binding = _binding;
     final lastSeekAt = _lastSeekAt;
+    // Without rate control the player's rate is unknown, so the step sets it once the adapter can (SDK.md §10.2).
+    if (!adapter.canSetRate) _appliedRate = null;
     final result = reconcileStep(
       phase: room.phase,
       positionMs: room.positionMs,
@@ -1118,8 +1242,14 @@ final class WatchParty<T> {
       ),
       nudging: _nudging,
       sinceSeekMs: lastSeekAt == null ? null : now - lastSeekAt,
+      seekTookMs: _seekTookMs,
+      playTookMs: _playTookMs,
+      catchingUp: _catchingUp,
+      catchUps: _catchUps,
     );
     _nudging = result.nudging;
+    _catchingUp = result.catchingUp;
+    _catchUps = result.catchUps;
     _playTimer?.cancel();
     _playTimer = null;
     final playIn = result.playInMs;
@@ -1137,21 +1267,23 @@ final class WatchParty<T> {
         case PlayAction():
           _command(lane, (p) => _play(p, binding));
         case SetRateAction(:final rate):
-          _appliedRate = rate;
-          _command(lane, (p) => p.setRate(rate));
+          // A nudging step's setRate is the nudge rate (SDK.md §11.2).
+          _applyRate(lane, rate, nudge: result.nudging);
         case SeekAction(:final positionMs):
-          _lastSeekAt = now;
-          _command(lane, (p) => p.seek(positionMs), seek: true);
+          _seekCommand(lane, positionMs);
       }
     }
   }
 
-  /// A step's `play` on the adapter bound by [binding]. When it throws and the player still reads paused while that
+  /// A step's `play` on the adapter bound by [binding], timed from the call to its return: one that returns while that
+  /// binding holds sets the play duration (SDK.md §11.1). When it throws and the player still reads paused while that
   /// binding holds and the room plays, the player refused to start: blocked, with one [PlayBlockedEvent] (SDK.md
   /// §10.2).
   Future<void> _play(PlayerAdapter player, int binding) async {
+    final at = _nowMs();
     try {
       await player.play();
+      if (_bound && binding == _binding) _playTookMs = _nowMs() - at;
     } on Object catch (error) {
       if (_blocked || !_bound || binding != _binding || _room?.phase != Phase.playing || !player.paused) return;
       _blocked = true;
@@ -1166,7 +1298,8 @@ final class WatchParty<T> {
     final lane = _attached?.lane;
     if (!_bound || lane == null) return PlayerState.loading;
     final adapter = lane.adapter;
-    if (!adapter.firstFrameShown || lane.seeks > 0) return PlayerState.loading;
+    // A catch-up lasts until the player starts (SDK.md §10.2).
+    if (!adapter.firstFrameShown || lane.seeks > 0 || _catchingUp) return PlayerState.loading;
     final room = _room!;
     final relayNow = _clock?.relayTimeAt(_nowMs());
     if (room.phase == Phase.playing && relayNow == null) return PlayerState.loading;
@@ -1186,6 +1319,21 @@ final class WatchParty<T> {
       final running = room.phase == Phase.playing && relayNow! >= room.atMs;
       return running && holdAt == null ? PlayerState.buffering : PlayerState.loading;
     }
+    // Following the running room needs a seek first, whether or not the step has queued it yet.
+    if (holdAt == null &&
+        relayNow != null &&
+        farFromRoom(
+          room: room,
+          durationMs: _media!.durationMs,
+          relayNowMs: relayNow,
+          offsetMs: _offsetMs,
+          playerPositionMs: adapter.positionMs,
+          playerDurationMs: adapter.durationMs,
+          canSetRate: adapter.canSetRate,
+          seekAccuracyMs: adapter.seekAccuracyMs,
+        )) {
+      return PlayerState.loading;
+    }
     return PlayerState.ready;
   }
 
@@ -1193,7 +1341,7 @@ final class WatchParty<T> {
   // Status (SDK.md §10)
 
   _StatusKey get _statusKey =>
-      (epoch: _epoch, player: _player, match: _media == null ? null : _match, offsetMs: _offsetMs);
+      (epoch: _epoch, holdRev: _holdRev, player: _player, match: _media == null ? null : _match, offsetMs: _offsetMs);
 
   /// Recomputes the player state, publishes the state and sends `status` when it changed.
   void _refresh() {
@@ -1203,8 +1351,11 @@ final class WatchParty<T> {
     _publish();
     if (_connection != Connection.connected || _lastStatus == _statusKey) return;
     final since = _lastStatusAt == null ? null : _nowMs() - _lastStatusAt!;
-    // A status for a new epoch skips the spacing: the relay waits for it (SDK.md §10.3).
-    if (since == null || since >= _statusSpacingMs || _lastStatus?.epoch != _epoch) {
+    // A status for a new epoch or hold skips the spacing: the relay waits for it (SDK.md §10.3).
+    if (since == null ||
+        since >= _statusSpacingMs ||
+        _lastStatus?.epoch != _epoch ||
+        _lastStatus?.holdRev != _holdRev) {
       _sendStatus();
     } else {
       _statusTimer ??= Timer(Duration(milliseconds: _statusSpacingMs - since), () {
@@ -1226,6 +1377,7 @@ final class WatchParty<T> {
       'match': key.match?.toJson(),
       'offsetMs': key.offsetMs,
       if (rtt != null) 'rttMs': rtt,
+      if (key.holdRev case final holdRev?) 'holdRev': holdRev,
     });
     _lastStatus = key;
     _lastStatusAt = _nowMs();
@@ -1253,6 +1405,7 @@ final class WatchParty<T> {
       throw const PartyException(ErrorCode.invalidMessage, 'offsetMs must be between -604800000 and 604800000');
     }
     _offsetMs = offsetMs;
+    _endCatchUp();
     _step();
     _refresh();
   }
@@ -1276,6 +1429,8 @@ final class WatchParty<T> {
   /// Everyone starts together once ready.
   void play() {
     _checkControl();
+    // The relay handles the held command before this play, so the play's answer ends the hold too (SDK.md §12).
+    if (_holdTimer != null) _holdPlayed = true;
     _send({'type': 'play'});
   }
 
@@ -1289,7 +1444,7 @@ final class WatchParty<T> {
       _command(lane, (p) => p.pause());
     }
     _send({'type': 'pause', if (position != null) 'positionMs': position});
-    _hold('pause');
+    _hold('pause', (_) => true);
   }
 
   /// Moves the room to [positionMs] of this player's own file.
@@ -1301,11 +1456,13 @@ final class WatchParty<T> {
     final roomMs = _roomPositionOf(positionMs);
     final lane = _bound ? _attached?.lane : null;
     if (lane != null) {
-      _lastSeekAt = _nowMs();
-      _command(lane, (p) => p.seek(positionMs), seek: true);
+      _endCatchUp();
+      _seekCommand(lane, positionMs);
     }
     _send({'type': 'seek', 'positionMs': roomMs});
-    _hold('seek');
+    // The relay seeks to min(positionMs, durationMs) (SPEC.md §7.8).
+    final target = min(roomMs, _media!.durationMs);
+    _hold('seek', (room) => room.positionMs == target);
     // The queued local seek is an SDK seek: the player is loading until it has run (SDK.md §10.2 rule 5, §12).
     if (lane != null) _refresh();
   }
@@ -1317,17 +1474,17 @@ final class WatchParty<T> {
       throw const PartyException(ErrorCode.invalidMessage, 'rate must be between 0.5 and 2.0');
     }
     final lane = _attached?.lane;
-    if (_bound && lane != null && lane.adapter.canSetRate) {
-      _appliedRate = rate;
-      _command(lane, (p) => p.setRate(rate));
-    }
+    if (_bound && lane != null && lane.adapter.canSetRate) _applyRate(lane, rate);
     _send({'type': 'rate', 'rate': rate});
-    _hold('rate');
+    _hold('rate', (room) => room.rate == rate);
   }
 
-  /// Plays [media] in the room from [positionMs] of the host's own file.
+  /// Plays [media] in the room from [positionMs] of this party's own file.
   ///
-  /// Only the host may call this. [ref] is the app's value that reopens that file.
+  /// With [autoplay] false, the room loads [media] and then pauses instead of playing once everyone is ready.
+  ///
+  /// Only a media setter may call this: the host, or anyone while [Room.mediaControl] is `everyone`
+  /// ([PartyState.canSetMedia]). [ref] is the app's value that reopens that file.
   ///
   /// While the room plays [media], [PartyState.choice] is a candidate with id `""`, this [ref] and the media's
   /// `durationMs`. It stays so after a host transfer or [detachPlayer], so a former host returns to the file like a
@@ -1337,29 +1494,68 @@ final class WatchParty<T> {
   /// or after this call.
   ///
   /// The party keeps its own copy of [media], so changing its maps afterwards changes nothing. A `setMedia` lost on a
-  /// dropped connection is sent again once the party resumes, as long as the party is still host.
-  void setMedia(Media media, T ref, {int positionMs = 0}) {
-    _checkHost();
+  /// dropped connection is sent again once the party resumes, as long as the party is still a media setter. One `setMedia` is
+  /// in flight at a time: a call before the relay answered the last one waits, and the latest such call goes out once
+  /// it is answered.
+  void setMedia(Media media, T ref, {int positionMs = 0, bool autoplay = true}) {
+    _checkMediaSetter();
     final problem = checkMedia(media);
     if (problem != null) throw PartyException(ErrorCode.invalidMessage, problem);
     if (positionMs < 0 || positionMs > maxSafeInt) {
       throw const PartyException(ErrorCode.invalidMessage, 'positionMs must be an int of at least 0');
     }
     final own = copyMedia(media);
-    _own = (media: own, ref: ref);
-    final message = {'type': 'setMedia', 'media': own.toJson(), 'positionMs': positionMs};
-    _pendingSetMedia = message;
+    final call = (
+      media: own,
+      ref: ref,
+      message: {
+        'type': 'setMedia',
+        'media': own.toJson(),
+        'positionMs': positionMs,
+        if (!autoplay) 'autoplay': false,
+      }
+    );
+    // One `setMedia` is in flight at a time: a further call waits for its answer (SDK.md §10.2).
+    if (_pendingSetMedia != null) {
+      _waitingSetMedia = call;
+      return;
+    }
+    _sendSetMedia(call);
     _rebind();
-    _send(message);
     _refresh();
   }
 
   /// Stops the media, and the room goes idle.
   ///
-  /// Only the host may call this.
+  /// Only a media setter may call this ([PartyState.canSetMedia]). A [setMedia] waiting for the one in flight is dropped.
   void clearMedia() {
-    _checkHost();
+    _checkMediaSetter();
+    _waitingSetMedia = null;
+    // A resume then doesn't send the one in flight again (SDK.md §14).
+    if (_pendingSetMedia != null) _setMediaCleared = true;
     _send({'type': 'clearMedia'});
+  }
+
+  /// Sends [call] as the `setMedia` in flight, which is own media from now on (SDK.md §9.1, §10.2).
+  void _sendSetMedia(_SetMedia<T> call) {
+    _own = (media: call.media, ref: call.ref);
+    _pendingSetMedia = call.message;
+    _setMediaCleared = false;
+    _send(call.message);
+  }
+
+  /// Once the `setMedia` in flight is answered, takes the waiting one to send, or drops it when the snapshot doesn't
+  /// make this party a media setter (SDK.md §10.2).
+  _SetMedia<T>? _takeWaitingSetMedia() {
+    final waiting = _waitingSetMedia;
+    _waitingSetMedia = null;
+    return _setsMedia(_room!, _peerId!) ? waiting : null;
+  }
+
+  /// Whether [peerId] may set the media in [room]: the host, or any participant while media control is `everyone`.
+  static bool _setsMedia(Room room, String peerId) {
+    final me = room.participant(peerId);
+    return me != null && (me.host || room.mediaControl == Control.everyone);
   }
 
   /// Sets who may play, pause, seek and set the rate.
@@ -1368,6 +1564,14 @@ final class WatchParty<T> {
   void setControl(Control mode) {
     _checkHost();
     _send({'type': 'setControl', 'mode': mode.name});
+  }
+
+  /// Sets who may set and clear the media.
+  ///
+  /// Only the host may call this.
+  void setMediaControl(Control mode) {
+    _checkHost();
+    _send({'type': 'setMediaControl', 'mode': mode.name});
   }
 
   /// Makes [peerId] the host.
@@ -1406,8 +1610,10 @@ final class WatchParty<T> {
 
   void _send(Map<String, Object?> message) => _conn!.send(message);
 
-  void _hold(String re) {
+  void _hold(String re, bool Function(Room room) answers) {
     _holdRe = re;
+    _holdAnswers = answers;
+    _holdPlayed = false;
     _holdTimer?.cancel();
     _holdTimer = Timer(const Duration(milliseconds: _commandHoldMs), () {
       _clearHold();
@@ -1420,6 +1626,8 @@ final class WatchParty<T> {
     _holdTimer?.cancel();
     _holdTimer = null;
     _holdRe = null;
+    _holdAnswers = null;
+    _holdPlayed = false;
   }
 
   void _checkMember() {
@@ -1433,6 +1641,11 @@ final class WatchParty<T> {
     _checkMember();
     if (_media == null) throw const PartyException(ErrorCode.invalidMessage, 'the room has no media');
     if (!_state.canControl) throw const PartyException(ErrorCode.forbidden, 'only controllers may do this');
+  }
+
+  void _checkMediaSetter() {
+    _checkMember();
+    if (!_state.canSetMedia) throw const PartyException(ErrorCode.forbidden, 'only media setters may do this');
   }
 
   void _checkHost() {
@@ -1531,9 +1744,12 @@ final class WatchParty<T> {
     _room = null;
     _rev = 0;
     _epoch = 0;
+    _holdRev = null;
     _ownEpoch = false;
     _own = null;
     _pendingSetMedia = null;
+    _waitingSetMedia = null;
+    _setMediaCleared = false;
     _media = null;
     _match = null;
     _choice = null;
@@ -1546,11 +1762,15 @@ final class WatchParty<T> {
     _bound = false;
     _blocked = false;
     _nudging = false;
+    _endCatchUp();
     _lastSeekAt = null;
+    _seekTookMs = null;
+    _playTookMs = null;
     _stepWanted = false;
     _lastStatus = null;
     _lastStatusAt = null;
     _holdRe = null;
+    _holdAnswers = null;
   }
 
   void _checkOpen() {
@@ -1598,14 +1818,14 @@ final class WatchParty<T> {
   }
 }
 
-typedef _StatusKey = ({int epoch, PlayerState player, Match? match, int offsetMs});
+typedef _StatusKey = ({int epoch, int? holdRev, PlayerState player, Match? match, int offsetMs});
 
 /// A resume token (SPEC.md §11.1): 32 random bytes, base64url without padding.
 final _tokenPattern = RegExp(r'^[A-Za-z0-9_-]{43}$');
 
 /// The fields of a `joined`.
 final class _Joined {
-  _Joined._(this.code, this.peerId, this.token, this.room, this.media);
+  _Joined._(this.code, this.peerId, this.token, this.room, this.holdRev, this.media);
 
   /// Throws [FormatException] when [joined] fails `joined.schema.json` or its media the receive checks (SDK.md §8).
   factory _Joined.parse(JsonObject joined) {
@@ -1616,14 +1836,30 @@ final class _Joined {
     if (!isRelayCode(code) || !isPeerId(peerId) || !_tokenPattern.hasMatch(token) || joined.integer('serverTime') < 0) {
       throw const FormatException('malformed joined');
     }
-    return _Joined._(code, peerId, token, Room.fromJson(joined.object('room').map), _receivedMedia(joined));
+    final room = joined.object('room').map;
+    return _Joined._(code, peerId, token, Room.fromJson(room), parseHoldRev(room), _receivedMedia(joined));
   }
 
   final String code;
   final String peerId;
   final String token;
   final Room room;
+  final int? holdRev;
   final Media? media;
+}
+
+/// A `setMedia` call: the descriptor, the app's ref for its file and the message that shares it.
+typedef _SetMedia<T> = ({Media media, T ref, Map<String, Object?> message});
+
+/// The end reason of a valid `closed` (SDK.md §7.4, §8), or null for any other message.
+EndReason? _closedReason(JsonObject message) {
+  final reason = message.map['reason'];
+  if (message.map['type'] != 'closed' || reason is! String || reason.isEmpty) return null;
+  return switch (reason) {
+    'kicked' => EndReason.kicked,
+    'expired' => EndReason.expired,
+    _ => EndReason.ended,
+  };
 }
 
 /// The `media` member of a `room` or `joined`: present, and null or a descriptor that passes the receive checks of
@@ -1657,6 +1893,9 @@ final class _Lane {
   /// Commands queued or running, and the seeks among them.
   var pending = 0;
   var seeks = 0;
+
+  /// A seek ran since the lane was last idle.
+  var seeked = false;
 }
 
 /// One `create` or `join` under way, so [WatchParty.leave] can cancel it (SDK.md §7.2).

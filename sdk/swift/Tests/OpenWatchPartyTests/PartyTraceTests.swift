@@ -298,7 +298,9 @@ private final class TraceRun {
                     return
                 }
                 guard let positionMs = s["positionMs"] == nil ? 0 : int64("positionMs") else { return }
-                try party.setMedia(media, ref: s["ref"]?.string ?? "", positionMs: positionMs)
+                try party.setMedia(
+                    media, ref: s["ref"]?.string ?? "", positionMs: positionMs, autoplay: s["autoplay"]?.bool ?? true
+                )
             case "clearMedia": try party.clearMedia()
             case "play": try party.play()
             case "pause": try party.pause()
@@ -315,6 +317,12 @@ private final class TraceRun {
                     return
                 }
                 try party.setControl(mode)
+            case "setMediaControl":
+                guard let mode = s["mode"]?.string.flatMap(Control.init(rawValue:)) else {
+                    Issue.record("no media control mode in \(JSONValue(.object(s, unpaired: false)))")
+                    return
+                }
+                try party.setMediaControl(mode)
             case "lock": try party.lock(s["locked"]?.bool ?? false)
             case "kick": try party.kick(s["peerId"]?.string ?? "")
             case "transferHost": try party.transferHost(s["peerId"]?.string ?? "")
@@ -483,6 +491,7 @@ private final class TraceRun {
         case "connection": return .string("\(state.connection)")
         case "peerId": return state.peerId.map { .string($0) } ?? .null
         case "room": return int(state.room?.rev)
+        case "autoplay": return state.room.map { .bool($0.autoplay) } ?? .null
         case "media": return state.media.map { .string($0.title) } ?? .null
         case "match":
             guard let m = state.match else { return .null }
@@ -496,6 +505,7 @@ private final class TraceRun {
         case "endReason": return state.endReason.map { .string("\($0)") } ?? .null
         case "isHost": return .bool(state.isHost)
         case "canControl": return .bool(state.canControl)
+        case "canSetMedia": return .bool(state.canSetMedia)
         case "roomPositionMs": return int(party.roomPositionMs())
         default:
             Issue.record("unknown state field \(field)")

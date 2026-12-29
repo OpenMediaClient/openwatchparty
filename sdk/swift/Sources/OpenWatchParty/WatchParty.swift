@@ -136,13 +136,19 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private var room: Room?
 
     private var epoch: Int64 = 0
+    /// The hold revision of the last snapshot processed, nil when it had none (SDK.md §8).
+    private var holdRev: Int64?
     private var media: Media?
     /// The descriptor of this party's last `setMedia`, and the choice for it: the app's file (SDK.md §9.1).
     private var own: OwnMedia?
     /// The current epoch holds the party's own media, as decided when it started (SDK.md §9.1).
     private var ownEpoch = false
-    /// The text of this party's `setMedia` while it is pending (SDK.md §10.2), to send again after a resume (§14).
+    /// The text of this party's `setMedia` in flight (SDK.md §10.2), to send again after a resume (§14).
     private var pendingSetMedia: String?
+    /// The latest `setMedia` called while one was in flight, sent once that is answered (SDK.md §10.2).
+    private var waitingSetMedia: SetMediaCall?
+    /// A `clearMedia` followed the `setMedia` in flight, so a resume doesn't send it again (SDK.md §14).
+    private var setMediaCleared = false
 
     private var match: Match?
     private var choice: Candidate<Ref>?
@@ -173,11 +179,22 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private var attachedRef: Ref?
     private var away = false
     private var bound = false
+    /// Counts the bindings, so a command's late outcome can tell whether the binding it ran under still holds.
+    private var binding = 0
     /// The bound adapter refused to start: a `play` the SDK issued threw and it read paused (SDK.md §10.2).
     private var blocked = false
-    private var appliedRate = 1.0
+    /// The rate last set successfully on the bound adapter, or nil when unknown (SDK.md §10.2).
+    private var appliedRate: Double?
     private var nudging = false
+    /// The last setRate started on the attached adapter was a nudge, so its release restores the rate (SDK.md §11.2).
+    private var nudged = false
     private var lastSeekAtMs: Int64?
+    /// How long the last SDK seek on this adapter took (SDK.md §11.1).
+    private var seekTookMs: Int64?
+    /// How long the last SDK play on this adapter took (SDK.md §11.1).
+    private var playTookMs: Int64?
+    private var catchingUp = false
+    private var catchUps: Int64 = 0
     private var playerState = PlayerState.idle
     /// The adapters with a command queued or running, each with its own lane (SDK.md §11.1).
     private var lanes: [Lane] = []
@@ -189,6 +206,10 @@ public final class WatchParty<Ref: Equatable & Sendable> {
 
     private var holdTimer: Alarm?
     private var holdRe: String?
+    /// Which accepted snapshot answers the held command (SDK.md §12).
+    private var holdAnswers: ((Room) -> Bool)?
+    /// This party sent `play` since the held command, so the play's answer ends the hold too (SDK.md §12).
+    private var holdPlayed = false
 
     // MARK: Status
 
@@ -438,7 +459,12 @@ public final class WatchParty<Ref: Equatable & Sendable> {
                 return
             }
             if joined != nil {
-                later.append(message)
+                // After `joined` the connection is the participant's: a `closed` ends the party at once (SDK.md §14).
+                if case .closed(let reason) = message {
+                    done.resume(.ended(closedReason(reason)))
+                } else {
+                    later.append(message)
+                }
                 return
             }
             switch message {
@@ -457,7 +483,11 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         }
         link.onPong = { finish() }
         link.onClosed = { code in
-            done.resume(.failed(PartyError(.unreachable, "connection closed (\(code.map { "\($0)" } ?? "no status"))")))
+            if joined != nil && code == Owp.closeReplaced {
+                done.resume(.ended(.replaced))
+            } else {
+                done.resume(.failed(PartyError(.unreachable, "connection closed (\(code.map { "\($0)" } ?? "no status"))")))
+            }
         }
         let check = ResumeCheck(finish)
         if needClock != nil { resumeCheck = check }
@@ -469,6 +499,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             return
         case .failed(let error):
             throw error
+        case .ended(let reason):
+            throw Ending(reason: reason)
         case .timedOut:
             link.close()
             throw PartyError(.unreachable, "no answer to \(type)")
@@ -487,6 +519,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         self.link = link
         startSent = true
         defer { if myGeneration == generation { startSent = false } }
+        // A member follows the room only with relay time: this link needs a sample in time (SDK.md §7.1).
+        link.requireSample(within: Owp.connectTimeoutMs)
         do {
             try await admit(link, text, type, needClock: nil) { [self] joined in
                 if myGeneration != generation {
@@ -514,22 +548,45 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         link.onPong = {}
         link.onClosed = { [self] in linkClosed(link, $0) }
         room = joined.room
+        holdRev = joined.holdRev
         connection = .connected
         resumeWindow?.cancel()
         resumeWindow = nil
         if resumed, let previous { participantEvents(previous, joined.room) }
-        if !resumed || joined.room.epoch != epoch {
-            pendingSetMedia = nil
-            newEpoch(joined.room.epoch, joined.media)
+        // A relay restored from an older state can reuse the epoch number for other media, null included (SDK.md §14).
+        let sameMedia = switch (joined.media, media) {
+        case (nil, nil): true
+        case let (received?, had?): received.sameDescriptor(as: had)
+        default: false
         }
-        // A `setMedia` still pending never reached the room: as host the party sends it again after the status, else
-        // it gives it up (SDK.md §14).
-        let isHost = joined.room.participants.contains { $0.peerId == joined.peerId && $0.host }
-        let resend = isHost ? pendingSetMedia : nil
-        if resend == nil && pendingSetMedia != nil {
-            pendingSetMedia = nil
+        let starts = !resumed || joined.room.epoch != epoch || !sameMedia
+        // A new epoch with the descriptor in flight answers it, and a waiting one is in flight next. Otherwise it never
+        // reached the room, or a clear followed it. After a clear it isn't sent again, and a waiting one, made after
+        // the clear, is in flight in its place. Otherwise a media setter sends it again and a waiting one keeps
+        // waiting; any other party gives both up (SDK.md §10.2, §14). Either goes out after the status.
+        var next: SetMediaCall?
+        if pendingSetMedia != nil {
+            let isMediaSetter = joined.room.isMediaSetter(joined.peerId)
+            var answered = false
+            if starts, let received = joined.media, let own { answered = received.sameDescriptor(as: own.media) }
+            if answered || setMediaCleared {
+                next = takeWaitingSetMedia()
+                pendingSetMedia = next?.text
+            } else if !isMediaSetter {
+                pendingSetMedia = nil
+                waitingSetMedia = nil
+            }
+        }
+        if starts {
+            newEpoch(joined.room.epoch, joined.media)
+        } else {
             rebind()
         }
+        if let next {
+            own = next.own
+            setMediaCleared = false
+        }
+        let resend = pendingSetMedia
         lastStatus = nil
         lastStatusAtMs = nil
         statusTimer?.cancel()
@@ -550,13 +607,13 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private func handle(_ link: Link, _ message: In) {
         guard link === self.link, connection == .connected else { return }
         switch message {
-        case .room(let next, let action, let mediaJSON):
-            snapshot(next, action, mediaJSON)
+        case .room(let next, let holdRev, let action, let mediaJSON):
+            snapshot(next, holdRev, action, mediaJSON)
         case .error(let code, let message, let re):
             refused(PartyError(PartyError.Code(rawValue: code), message, re: re))
         case .closed(let reason):
             link.close(1000)
-            endParty(reason == "kicked" ? .kicked : reason == "expired" ? .expired : .ended)
+            endParty(closedReason(reason))
         case .joined, .malformedJoined, .pong:
             break
         }
@@ -565,7 +622,7 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     /// An accepted `room` (SDK.md §8). One of a new epoch must carry that epoch's media, else the party can't follow the
     /// room; in order, the snapshot replaces the old one and the new epoch starts, then come its events and a step, as
     /// for `joined`. A `media` member of the party's own epoch is ignored.
-    private func snapshot(_ next: Room, _ action: In.Action?, _ mediaJSON: JSON?) {
+    private func snapshot(_ next: Room, _ nextHoldRev: Int64?, _ action: In.Action?, _ mediaJSON: JSON?) {
         guard let previous = room, next.rev > previous.rev else { return }
         var newMedia: Media??
         if next.epoch != epoch {
@@ -577,9 +634,15 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             newMedia = media
         }
         room = next
+        holdRev = nextHoldRev
         if let newMedia {
-            pendingSetMedia = nil
+            // Only an epoch of this party's own `setMedia` answers the one in flight: a clear's has null media, another
+            // host's their action. It is checked against the descriptor in flight before a waiting one goes out.
+            let answers = pendingSetMedia != nil && newMedia != nil && action?.kind == "media" && action?.by == peerId
+            let waiting = answers ? takeWaitingSetMedia() : nil
+            if answers { pendingSetMedia = waiting?.text }
             newEpoch(next.epoch, newMedia)
+            if let waiting { sendSetMedia(waiting) }
         }
         participantEvents(previous, next)
         if let action {
@@ -590,7 +653,11 @@ public final class WatchParty<Ref: Equatable & Sendable> {
                 byMe: action.by != nil && action.by == peerId,
                 room: next
             ))
-            endHold()
+            // Only this party's own action of the held command's kind, with its value, answers it (SDK.md §12).
+            if action.by == peerId,
+               (action.kind == holdRe && holdAnswers?(next) == true) || (action.kind == "play" && holdPlayed) {
+                endHold()
+            }
         }
         updatePlayer()
         publish()
@@ -606,15 +673,19 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     }
 
     private func refused(_ error: PartyError) {
-        if error.re != nil && error.re == holdRe { endHold() }
+        if error.re != nil && (error.re == holdRe || (error.re == "play" && holdPlayed)) { endHold() }
         if error.re == "setMedia" && pendingSetMedia != nil {
-            // The binding rule, then a step (SDK.md §10.2).
-            pendingSetMedia = nil
-            rebind()
-            updatePlayer()
-            publish()
-            requestStatus()
-            step()
+            if let waiting = takeWaitingSetMedia() {
+                sendSetMedia(waiting)
+            } else {
+                // The binding rule, then a step (SDK.md §10.2).
+                pendingSetMedia = nil
+                rebind()
+                updatePlayer()
+                publish()
+                requestStatus()
+                step()
+            }
         }
         if error.re != "create" && error.re != "join" && error.re != "resume" { emit(ErrorEvent(error: error)) }
     }
@@ -838,7 +909,7 @@ public final class WatchParty<Ref: Equatable & Sendable> {
 
     /// Tells the party that the user's player `player` has the file `ref` open.
     ///
-    /// `ref` is normally `state.choice.ref` as published. As host, it can also be the `ref` passed to `setMedia`.
+    /// `ref` is normally `state.choice.ref` as published. After `setMedia`, it can also be the `ref` passed to it.
     ///
     /// The party follows the room on the player, which binds it, whenever all of these hold (SDK.md §10.2):
     ///
@@ -850,7 +921,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     /// for a choice that has since changed stays unbound.
     ///
     /// Attaching another adapter releases the one attached before, as `detachPlayer` does. Attaching the same adapter
-    /// again replaces its ref and keeps its queued commands.
+    /// again with the same ref keeps its queued commands. With another ref it drops those that haven't started, since
+    /// they were for the old file.
     ///
     /// The call works while the party is idle or ended too. The adapter stays attached into the session that the next
     /// `create`, `join` or `resume` starts, also when an attempt fails.
@@ -860,6 +932,12 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     public func attachPlayer(_ player: any PlayerAdapter, ref: Ref) {
         if player !== adapter {
             release()
+            lastSeekAtMs = nil
+            seekTookMs = nil
+            playTookMs = nil
+        } else if ref != attachedRef {
+            // The player holds another file now: what was queued for the old one never runs on it (SDK.md §10.2).
+            lane(player)?.queue.removeAll { !$0.restore }
             lastSeekAtMs = nil
         }
         adapter = player
@@ -878,8 +956,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     /// Without `player`, the call releases the attached adapter. With `player`, it does so only when `player` is the
     /// one attached. Otherwise nothing changes.
     ///
-    /// The party drops a released adapter's commands that haven't started. If the SDK was nudging the adapter, the
-    /// adapter gets the room's rate back once (SDK.md §11.2).
+    /// The party drops a released adapter's commands that haven't started. If the last setRate that started on the
+    /// adapter was the SDK's nudge, the adapter gets the room's rate back once (SDK.md §11.2).
     ///
     /// - Returns: A task that completes once no released adapter has a command queued or running. Await it before
     ///   disposing of the player.
@@ -924,11 +1002,29 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private func bind() {
         guard let player = adapter else { return }
         bound = true
+        binding += 1
         nudging = false
-        let rate = room?.rate ?? 1
-        appliedRate = rate
-        if player.canSetRate { command(player) { try await $0.setRate(rate) } }
+        endCatchUp()
+        appliedRate = nil
+        if player.canSetRate { applyRate(player, room?.rate ?? 1) }
         step()
+    }
+
+    /// Queues a setRate on the bound `player`. While its binding holds, the rate becomes the applied rate when the call
+    /// returns, and the applied rate is unknown when it throws (SDK.md §10.2). Whether it is a `nudge` counts once it
+    /// starts (SDK.md §11.2).
+    private func applyRate(_ player: any PlayerAdapter, _ rate: Double, nudge: Bool = false) {
+        let issued = binding
+        command(player) { [self] in
+            if adapter === player { nudged = nudge }
+            do {
+                try await $0.setRate(rate)
+            } catch {
+                if issued == binding { appliedRate = nil }
+                throw error
+            }
+            if issued == binding { appliedRate = rate }
+        }
     }
 
     /// Unbinding never touches the adapter's queued commands; it ends blocked (SDK.md §10.2).
@@ -936,19 +1032,27 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         bound = false
         blocked = false
         nudging = false
+        endCatchUp()
         playTimer?.cancel()
         playTimer = nil
     }
 
-    /// Releases the attached adapter (SDK.md §11.2): its commands that haven't started are dropped, and while nudging
-    /// it gets the room's rate back once, as the rate is now. Its lane runs out on its own; nothing else reaches it.
+    private func endCatchUp() {
+        catchingUp = false
+        catchUps = 0
+    }
+
+    /// Releases the attached adapter (SDK.md §11.2): its commands that haven't started are dropped, and when the last
+    /// setRate that started on it was a nudge it gets the room's rate back once, as the rate is now. Its lane runs out
+    /// on its own; nothing else reaches it.
     private func release() {
         guard let player = adapter else { return }
         lane(player)?.queue.removeAll { !$0.restore }
-        if nudging {
+        if nudged && player.canSetRate {
             let rate = room?.rate ?? 1
             command(player, restore: true) { try await $0.setRate(rate) }
         }
+        nudged = false
         unbind()
         adapter = nil
         attachedRef = nil
@@ -975,9 +1079,11 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         lane.queue.append(command)
         lanes.append(lane)
         spawn { [self] in
+            var seeked = false
             while !lane.queue.isEmpty {
                 let next = lane.queue.removeFirst()
                 lane.running = next
+                seeked = seeked || next.seek
                 // A failed command is undone by the next step.
                 try? await next.run(player)
                 lane.running = nil
@@ -988,7 +1094,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             updatePlayer()
             publish()
             requestStatus()
-            if stepWanted {
+            // A finished seek steps at once, so a catch-up starts on time (SDK.md §11.1).
+            if stepWanted || seeked {
                 stepWanted = false
                 step()
             }
@@ -1011,9 +1118,15 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         waiting.waiter.resume(())
     }
 
+    /// Queues an SDK seek and times it (SDK.md §11.1): a seek that returns while no later SDK seek was issued, on the
+    /// attached adapter, sets the seek duration.
     private func seekCommand(_ player: any PlayerAdapter, _ positionMs: Int64) {
-        lastSeekAtMs = clock.nowMs()
-        command(player, seek: true) { try await $0.seek(to: positionMs) }
+        let at = clock.nowMs()
+        lastSeekAtMs = at
+        command(player, seek: true) { [self] player in
+            try await player.seek(to: positionMs)
+            if player === adapter && lastSeekAtMs == at { seekTookMs = clock.nowMs() - at }
+        }
     }
 
     /// A seek the SDK issued on `player` is queued or running.
@@ -1040,6 +1153,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             stepWanted = true
             return
         }
+        // Without rate control the player's rate is unknown, so the step sets it once the adapter can (SDK.md §10.2).
+        if !player.canSetRate { appliedRate = nil }
         let out = reconcile(StepInput(
             phase: room.phase,
             positionMs: room.positionMs,
@@ -1056,9 +1171,15 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             seekAccuracyMs: accuracyMs(player),
             appliedRate: appliedRate,
             nudging: nudging,
-            sinceSeekMs: lastSeekAtMs.map { clock.nowMs() - $0 }
+            sinceSeekMs: lastSeekAtMs.map { clock.nowMs() - $0 },
+            seekTookMs: seekTookMs,
+            playTookMs: playTookMs,
+            catchingUp: catchingUp,
+            catchUps: catchUps
         ))
         nudging = out.nudging
+        catchingUp = out.catchingUp
+        catchUps = out.catchUps
         playTimer?.cancel()
         playTimer = out.playInMs.map { clock.after($0) { [self] in step() } }
         for action in out.actions {
@@ -1066,16 +1187,21 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             case .pause:
                 command(player) { try await $0.pause() }
             case .setRate(let rate):
-                appliedRate = rate
-                command(player) { try await $0.setRate(rate) }
+                // A nudging step's setRate is the nudge rate (SDK.md §11.2).
+                applyRate(player, rate, nudge: out.nudging)
             case .seek(let positionMs):
                 seekCommand(player, positionMs)
             case .play:
+                let issued = binding
                 command(player) { [self] p in
+                    // Timed from the call to its return: a play that returns while its binding holds sets the play
+                    // duration (SDK.md §11.1).
+                    let at = clock.nowMs()
                     do {
                         try await p.play()
+                        if bound && issued == binding { playTookMs = clock.nowMs() - at }
                     } catch {
-                        refusedToPlay(p, error)
+                        refusedToPlay(p, issued, error)
                     }
                 }
             }
@@ -1086,9 +1212,10 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         requestStatus()
     }
 
-    /// A `play` the SDK issued threw: the player refused to start when it still reads paused (SDK.md §10.2).
-    private func refusedToPlay(_ player: any PlayerAdapter, _ error: any Error) {
-        guard !blocked, player === adapter, bound, player.paused, room?.phase == .playing else { return }
+    /// A `play` the SDK issued under `issued` threw: the player refused to start when that binding still holds and the
+    /// player still reads paused (SDK.md §10.2).
+    private func refusedToPlay(_ player: any PlayerAdapter, _ issued: Int, _ error: any Error) {
+        guard !blocked, bound, issued == binding, player.paused, room?.phase == .playing else { return }
         blocked = true
         updatePlayer()
         publish()
@@ -1100,7 +1227,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private func computePlayerState() -> PlayerState {
         if media == nil || match?.state == .unavailable || away { return .idle }
         guard bound, let player = adapter, let room else { return .loading }
-        if !player.firstFrameShown || seeking(player) { return .loading }
+        // A catch-up lasts until the player starts (SDK.md §10.2).
+        if !player.firstFrameShown || seeking(player) || catchingUp { return .loading }
         let now = link?.relayNow()
         // Without relay time the SDK can't place the player in a playing room (SDK.md §10.2).
         if room.phase == .playing && now == nil { return .loading }
@@ -1119,6 +1247,14 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             let running = now.map { roomRunning(phase: room.phase, atMs: room.atMs, t: $0) } ?? false
             return running && !held ? .buffering : .loading
         }
+        // Following the running room needs a seek first, whether or not the step has queued it yet.
+        if !held, let now, let media, farFromRoom(
+            room: room, durationMs: media.durationMs, nowMs: now, offsetMs: offsetMs,
+            playerPositionMs: player.positionMs, playerDurationMs: player.durationMs,
+            canSetRate: player.canSetRate, seekAccuracyMs: accuracyMs(player)
+        ) {
+            return .loading
+        }
         return .ready
     }
 
@@ -1133,12 +1269,12 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private func statusFields() -> StatusFields {
         StatusFields(
             epoch: epoch, player: playerState, match: media != nil ? match : nil, offsetMs: offsetMs,
-            rttMs: link?.sync.best?.rttMs
+            rttMs: link?.sync.best?.rttMs, holdRev: holdRev
         )
     }
 
-    /// Sends `status` when it changed (or `force`), at most one per 250 ms except the first for a new epoch, which
-    /// goes out at once; never while reconnecting.
+    /// Sends `status` when it changed (or `force`), at most one per 250 ms except the first for a new epoch or hold
+    /// revision, which goes out at once; never while reconnecting.
     private func requestStatus(force: Bool = false) {
         guard connection == .connected else { return }
         let fields = statusFields()
@@ -1150,7 +1286,7 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         let changed = a != b
         if !changed && !force && !statusForced { return }
         let since = lastStatusAtMs.map { clock.nowMs() - $0 }
-        if let since, since < Owp.statusSpacingMs, last?.epoch == fields.epoch {
+        if let since, since < Owp.statusSpacingMs, last?.epoch == fields.epoch, last?.holdRev == fields.holdRev {
             if force { statusForced = true }
             if statusTimer == nil {
                 statusTimer = clock.after(Owp.statusSpacingMs - since) { [self] in
@@ -1182,6 +1318,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     /// The room starts everyone together.
     public func play() throws {
         try requireController()
+        // The relay handles the held command before this play, so the play's answer ends the hold too (SDK.md §12).
+        if holdRe != nil { holdPlayed = true }
         send(Out.play())
     }
 
@@ -1193,7 +1331,7 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         let player = bound ? adapter : nil
         let position = try player.map { try wirePosition($0.positionMs) }
         if let player { command(player) { try await $0.pause() } }
-        hold("pause")
+        hold("pause") { _ in true }
         send(Out.pause(positionMs: position))
     }
 
@@ -1205,8 +1343,13 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         if positionMs < 0 { throw PartyError(.invalidMessage, "positionMs is negative") }
         let roomPositionMs = try wirePosition(positionMs)
         let seeks = bound && adapter != nil
-        if seeks, let player = adapter { seekCommand(player, positionMs) }
-        hold("seek")
+        if seeks, let player = adapter {
+            endCatchUp()
+            seekCommand(player, positionMs)
+        }
+        // The relay seeks to min(positionMs, durationMs) (SPEC.md §7.8).
+        let target = min(roomPositionMs, media?.durationMs ?? roomPositionMs)
+        hold("seek") { $0.positionMs == target }
         send(Out.seek(positionMs: roomPositionMs))
         // The queued local seek is an SDK seek: the player is loading until it has run (SDK.md §10.2 rule 5, §12).
         if seeks {
@@ -1229,11 +1372,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     public func setRate(_ rate: Double) throws {
         try requireController()
         guard rate >= Owp.minRate && rate <= Owp.maxRate else { throw PartyError(.invalidMessage, "rate is outside 0.5–2.0") }
-        if bound, let player = adapter, player.canSetRate {
-            appliedRate = rate
-            command(player) { try await $0.setRate(rate) }
-        }
-        hold("rate")
+        if bound, let player = adapter, player.canSetRate { applyRate(player, rate) }
+        hold("rate") { $0.rate == rate }
         send(Out.rate(rate))
     }
 
@@ -1248,49 +1388,90 @@ public final class WatchParty<Ref: Equatable & Sendable> {
             throw PartyError(.invalidMessage, "offsetMs is beyond \(Owp.maxOffsetMs) either way")
         }
         self.offsetMs = offsetMs
+        endCatchUp()
         updatePlayer()
         publish()
         requestStatus()
         step()
     }
 
-    /// Shares `media` with the room, starting at `positionMs` of the host's own file.
+    /// Shares `media` with the room, starting at `positionMs` of this party's own file.
     ///
-    /// Only the host shares media. `ref` is the app's value that reopens the host's file.
+    /// Only a media setter shares media (`state.canSetMedia`): the host, or anyone while the room's `mediaControl` is
+    /// `everyone`. `ref` is the app's value that reopens the sender's file.
     ///
     /// Whenever the room plays `media`, `state.choice` is a candidate with id `""`, `ref` and the descriptor's duration
     /// (SDK.md §9.1). This holds also after this party hands over host. The app opens that choice like any other, and a
     /// player already attached with `ref` binds without reopening.
     ///
+    /// One `setMedia` is in flight at a time: a call before the relay answered the last one waits, and the latest such
+    /// call goes out once it is answered (SDK.md §10.2).
+    ///
+    /// With `autoplay` false, the room loads `media` and pauses once everyone is ready, instead of playing.
+    ///
     /// - Throws: `PartyError` with code `not_in_room` or `forbidden`. It throws `invalid_message` when `checkMedia`
     ///   refuses `media`, or when `positionMs` is negative or beyond 2^53 − 1.
-    public func setMedia(_ media: Media, ref: Ref, positionMs: Int64 = 0) throws {
+    public func setMedia(_ media: Media, ref: Ref, positionMs: Int64 = 0, autoplay: Bool = true) throws {
         try requireMember()
-        try requireHost()
+        try requireMediaSetter()
         if let problem = checkMedia(media) { throw PartyError(.invalidMessage, problem) }
         guard (0...Owp.maxInt).contains(positionMs) else {
             throw PartyError(.invalidMessage, "positionMs is negative or beyond 2^53 − 1")
         }
-        own = OwnMedia(media: media, choice: Candidate(id: "", ref: ref, durationMs: media.durationMs))
-        let text = Out.setMedia(media, positionMs: positionMs)
-        pendingSetMedia = text
+        let call = SetMediaCall(
+            own: OwnMedia(media: media, choice: Candidate(id: "", ref: ref, durationMs: media.durationMs)),
+            text: Out.setMedia(media, positionMs: positionMs, autoplay: autoplay)
+        )
+        // One `setMedia` is in flight at a time: a further call waits for its answer (SDK.md §10.2).
+        if pendingSetMedia != nil {
+            waitingSetMedia = call
+            return
+        }
+        sendSetMedia(call)
         rebind()
         updatePlayer()
         publish()
-        send(text)
         requestStatus()
     }
 
+    /// Stops the media. Only a media setter may (`state.canSetMedia`). A `setMedia` waiting for the one in flight is
+    /// dropped (SDK.md §10.2).
     public func clearMedia() throws {
         try requireMember()
-        try requireHost()
+        try requireMediaSetter()
+        waitingSetMedia = nil
+        // A resume then doesn't send the one in flight again (SDK.md §14).
+        if pendingSetMedia != nil { setMediaCleared = true }
         send(Out.clearMedia())
+    }
+
+    /// Sends `call` as the `setMedia` in flight, which is own media from now on (SDK.md §9.1, §10.2).
+    private func sendSetMedia(_ call: SetMediaCall) {
+        own = call.own
+        pendingSetMedia = call.text
+        setMediaCleared = false
+        send(call.text)
+    }
+
+    /// Once the `setMedia` in flight is answered, takes the waiting one to send, or drops it when this party isn't a
+    /// media setter in the snapshot (SDK.md §10.2).
+    private func takeWaitingSetMedia() -> SetMediaCall? {
+        let waiting = waitingSetMedia
+        waitingSetMedia = nil
+        return room?.isMediaSetter(peerId) == true ? waiting : nil
     }
 
     public func setControl(_ mode: Control) throws {
         try requireMember()
         try requireHost()
         send(Out.setControl(mode))
+    }
+
+    /// Sets who may set and clear the media besides the host. Only the host may.
+    public func setMediaControl(_ mode: Control) throws {
+        try requireMember()
+        try requireHost()
+        send(Out.setMediaControl(mode))
     }
 
     public func transferHost(_ peerId: String) throws {
@@ -1342,13 +1523,20 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         }
     }
 
+    private func requireMediaSetter() throws {
+        if room?.isMediaSetter(peerId) != true { throw PartyError(.forbidden, "only a media setter may do this") }
+    }
+
     private func requireParticipant(_ peerId: String) throws {
         if room?.participant(peerId) == nil { throw PartyError(.invalidMessage, "no participant \(peerId)") }
     }
 
-    /// No step until the relay answers the command, or 2 s (SDK.md §12).
-    private func hold(_ type: String) {
+    /// No step until the relay's `room` carries this party's action of `type` that `answers` accepts, it refuses the
+    /// command, or 2 s pass (SDK.md §12).
+    private func hold(_ type: String, _ answers: @escaping (Room) -> Bool) {
         holdRe = type
+        holdAnswers = answers
+        holdPlayed = false
         holdTimer?.cancel()
         holdTimer = clock.after(Owp.commandHoldMs) { [self] in endHold() }
     }
@@ -1356,6 +1544,8 @@ public final class WatchParty<Ref: Equatable & Sendable> {
     private func endHold() {
         guard holdRe != nil else { return }
         holdRe = nil
+        holdAnswers = nil
+        holdPlayed = false
         holdTimer?.cancel()
         holdTimer = nil
         step()
@@ -1374,7 +1564,6 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         statusTimer = nil
         heartbeat?.cancel()
         heartbeat = nil
-        endHold()
         updatePlayer()
         publish()
         let myGeneration = generation
@@ -1433,6 +1622,13 @@ public final class WatchParty<Ref: Equatable & Sendable> {
                 } catch is CancellationError {
                     next.close(1000)
                     if myGeneration == generation { resumeSent = false }
+                    return
+                } catch let ending as Ending {
+                    next.close(1000)
+                    if myGeneration == generation {
+                        resumeSent = false
+                        endParty(ending.reason)
+                    }
                     return
                 } catch {
                     // Any other failure is a failed attempt.
@@ -1537,6 +1733,7 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         holdTimer?.cancel()
         holdTimer = nil
         holdRe = nil
+        holdAnswers = nil
         statusTimer?.cancel()
         statusTimer = nil
         heartbeat?.cancel()
@@ -1545,10 +1742,13 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         place = nil
         room = nil
         epoch = 0
+        holdRev = nil
         media = nil
         own = nil
         ownEpoch = false
         pendingSetMedia = nil
+        waitingSetMedia = nil
+        setMediaCleared = false
         match = nil
         choice = nil
         mismatch = nil
@@ -1556,6 +1756,9 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         offsetMs = 0
         away = false
         lastSeekAtMs = nil
+        seekTookMs = nil
+        playTookMs = nil
+        endCatchUp()
         stepWanted = false
         playerState = .idle
         lastStatus = nil
@@ -1597,6 +1800,12 @@ public final class WatchParty<Ref: Equatable & Sendable> {
         let choice: Candidate<Ref>
     }
 
+    /// A `setMedia` call: `own` once sent, and the message `text`.
+    private struct SetMediaCall {
+        let own: OwnMedia
+        let text: String
+    }
+
     /// One adapter command. A `seek` is in flight from its queueing to its end; a `restore` stays queued through
     /// another release of its adapter.
     private final class Command {
@@ -1625,8 +1834,20 @@ public final class WatchParty<Ref: Equatable & Sendable> {
 private enum Admission: Sendable {
     case joined
     case failed(PartyError)
+    /// A status 4000 or a `closed` after a resume's `joined` (SDK.md §14).
+    case ended(EndReason)
     case timedOut
     case cancelled
+}
+
+/// A status 4000 or a `closed` after a resume attempt's `joined`: the party ends with `reason` (SDK.md §14).
+private struct Ending: Error {
+    let reason: EndReason
+}
+
+/// The end reason of a `closed` (SDK.md §7.4).
+private func closedReason(_ reason: String) -> EndReason {
+    reason == "kicked" ? .kicked : reason == "expired" ? .expired : .ended
 }
 
 /// The running resume attempt's re-check of its answer, compared by identity.

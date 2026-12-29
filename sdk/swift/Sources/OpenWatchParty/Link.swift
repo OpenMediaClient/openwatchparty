@@ -18,6 +18,7 @@ final class Link {
     private var reader: Task<Void, Never>?
     private var pinger: Alarm?
     private var silence: Alarm?
+    private var sampleDeadline: Alarm?
 
     init(url: String, socket: any WebSocketConnection, clock: PartyClock) {
         self.url = url
@@ -55,28 +56,43 @@ final class Link {
     /// Relay time now; nil before the first clock sample.
     func relayNow() -> Int64? { sync.relayTime(localMs: clock.nowMs()) }
 
+    /// Ends the connection as silence does, `onClosed` getting nil, when its clock has no sample `withinMs` from now
+    /// (SDK.md §7.1).
+    func requireSample(within withinMs: Int64) {
+        sampleDeadline = clock.after(withinMs) { [self] in
+            if !ended && sync.best == nil { end(nil) }
+        }
+    }
+
     /// Closes the connection; `onClosed` isn't called.
     func close(_ code: Int = 1000) {
         if ended { return }
-        ended = true
-        stopTimers()
+        stop()
         socket.close(code: code)
     }
 
     private func end(_ code: Int?) {
-        ended = true
-        stopTimers()
+        let closed = onClosed
+        stop()
         socket.close(code: 1000)
-        onClosed(code)
+        closed(code)
     }
 
-    private func stopTimers() {
+    /// Stops the timers and the reader, and drops the callbacks: they hold this link and its party, which would
+    /// otherwise keep each other alive.
+    private func stop() {
+        ended = true
         silence?.cancel()
         silence = nil
+        sampleDeadline?.cancel()
+        sampleDeadline = nil
         pinger?.cancel()
         pinger = nil
         reader?.cancel()
         reader = nil
+        onMessage = { _ in }
+        onPong = {}
+        onClosed = { _ in }
     }
 
     private func armSilence() {

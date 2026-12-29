@@ -56,6 +56,11 @@ func rsRonin() *Media {
 		DurationMs: 7_320_000}
 }
 
+func rsAlien() *Media {
+	return &Media{Kind: "movie", Title: "Alien", Year: new(1979), Ids: map[string]string{"imdb": "tt0078748"},
+		DurationMs: 7_020_000}
+}
+
 // rsAttempt advances waitMs to the start of a reconnect attempt, pinned to the millisecond: it connects to url and
 // sends resume as ann (SDK.md §14).
 func (t *trace) rsAttempt(waitMs int64, url string) {
@@ -270,6 +275,40 @@ func partyResumeTraces() []Case {
 		add(tr)
 	}
 
+	// SDK.md §5, §7.1, §14: with every round trip at 1100 ms, each pong is ignored but re-arms the silence timer, so the
+	// party is connected without relay time. 10000 ms after sending create, still without an accepted sample, the SDK
+	// closes the connection with 1000 and treats it as a drop; with pongs back at once, attempt 1 resumes 250 ms later.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a member connection without an accepted clock sample 10 s after sending create closes with 1000 and resumes", s)
+		tr.do(rsRtt(1100), out{})
+		room := tr.rsCreated()
+		tr.do(advance(9999), out{})
+		tr.do(advance(1), out{Net: objs(closed(1000)), State: state("connection", "reconnecting")})
+		tr.do(rsRtt(0), out{})
+		tr.rsAttempt(250, trURL)
+		room.Rev = 2
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{
+			Send:  objs(rsStatus(0, "idle", nil, 0, 0)),
+			State: state("connection", "connected", "room", 2),
+		})
+		add(tr)
+	}
+
+	// SDK.md §5, §7.1: the same slow pongs until local 5000; the ping sent then is answered at once and gives the first
+	// accepted sample, before 10000 ms after sending create, so the connection stays.
+	{
+		tr := newTrace("a member connection whose first accepted clock sample comes within 10 s of sending create stays", setup())
+		tr.do(rsRtt(1100), out{})
+		tr.rsCreated()
+		tr.do(advance(4999), out{})
+		tr.do(rsRtt(0), out{})
+		tr.do(advance(1), out{})
+		tr.do(advance(5000), out{State: state("connection", "connected")})
+		add(tr)
+	}
+
 	// SDK.md §7.4, §14: close status 4000 ends the party as replaced, with no attempt and no draw.
 	{
 		tr := newTrace("close status 4000 ends the party as replaced and never resumes", setup())
@@ -415,6 +454,46 @@ func partyResumeTraces() []Case {
 			Event: objs(evJoined("ben"), evAction("lock", "ben", false, 4)),
 			State: state("connection", "connected", "room", 4),
 		})
+		add(tr)
+	}
+
+	// SDK.md §7.4, §14, SPEC.md §16.1: after a reconnect attempt's joined, while its first clock sample is still 1000 ms
+	// away, the connection is the participant's: a close with status 4000 there ends the party as replaced at once,
+	// with no further attempt and no draw.
+	{
+		s := setup()
+		s.RttMs = 1000
+		s.Random = []float64{0}
+		tr := newTrace("a close with 4000 after a reconnect attempt's joined, before its clock sample, ends the party replaced", s)
+		room := tr.rsCreated()
+		tr.do(advance(1000), out{})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev = 2
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{State: state("connection", "reconnecting", "room", 1)})
+		tr.do(drop(4000), rsEnded("replaced", nil))
+		tr.do(advance(300_000), out{})
+		add(tr)
+	}
+
+	// SDK.md §7.4, §14, SPEC.md §16.1: a valid closed after a reconnect attempt's joined, before its first clock sample,
+	// ends the party at once with its reason and closes that connection with 1000, without leave and without waiting
+	// for the sample or the connect timeout; no attempt follows.
+	{
+		s := setup()
+		s.RttMs = 1000
+		s.Random = []float64{0}
+		tr := newTrace("a closed after a reconnect attempt's joined, before its clock sample, ends the party with its reason at once", s)
+		room := tr.rsCreated()
+		tr.do(advance(1000), out{})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev = 2
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{State: state("connection", "reconnecting", "room", 1)})
+		res := rsEnded("kicked", nil)
+		res.Net = objs(closed(1000))
+		tr.do(recv(o("type", "closed", "reason", "kicked")), res)
+		tr.do(advance(300_000), out{})
 		add(tr)
 	}
 
@@ -578,6 +657,204 @@ func partyResumeTraces() []Case {
 		add(tr)
 	}
 
+	// SDK.md §9.1, §10.2, §10.3, §12, §14: a setMedia called while one is in flight sends nothing and waits with its
+	// autoplay. Heat's epoch answers the one in flight: it is own media by the descriptor in flight, and then Ronin
+	// goes out with autoplay false, before the status the snapshot triggers. Ronin is lost on a drop; the same-epoch
+	// joined lists the party as host, so it goes again, autoplay included, right after the status. Its epoch, waiting
+	// with autoplay false, is own media under its ref and binds p1, attached with "ronin".
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a setMedia called while one is in flight goes out with its autoplay once that is answered, and again after a same-epoch resume", s)
+		room := tr.hostJoined()
+		tr.do(player("p1", "positionMs", 0, "paused", true, "durationMs", rsRonin().DurationMs, "canSetRate", true), out{})
+		tr.do(call("attachPlayer", "player", "p1", "ref", "ronin"), out{})
+		tr.do(advance(1000), out{})
+		heatMsg := o("type", "setMedia", "media", heat(), "positionMs", 0)
+		roninMsg := o("type", "setMedia", "media", rsRonin(), "positionMs", 0, "autoplay", false)
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{Send: objs(heatMsg)})
+		tr.do(call("setMedia", "media", rsRonin(), "ref", "ronin", "autoplay", false), out{})
+		room.Rev, room.Epoch, room.Phase, room.AtMs, room.WaitingOn = 2, 1, "waiting", tr.relayNow(), []string{"ann"}
+		tr.do(recv(room.withMedia(heat()).acted("media", "ann").msg()), out{
+			Event: objs(evAction("media", "ann", true, 2)),
+			Send:  objs(roninMsg, tr.status(1, "loading", matchOf("matched", 0))),
+			State: state("room", 2, "media", "Heat", "match", matchOf("matched", 0), "choice", choice("", "heat"),
+				"player", "loading"),
+		})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		back := newRoom(3, tr.relayNow(), annHost.reported("loading", matchOf("matched", 0)))
+		back.Epoch, back.Phase = 1, "paused"
+		tr.do(recv(joinedMsg("ann", back, heat(), tr.relayNow())), out{
+			Send:  objs(tr.status(1, "loading", matchOf("matched", 0)), roninMsg),
+			State: state("connection", "connected", "room", 3, "choice", choice("", "heat"), "player", "loading"),
+		})
+		back.Rev, back.Epoch, back.Phase, back.AtMs, back.WaitingOn = 4, 2, "waiting", tr.relayNow(), []string{"ann"}
+		tr.do(recv(back.withMedia(rsRonin()).autoplaying(false).acted("media", "ann").msg()), out{
+			Event:   objs(evAction("media", "ann", true, 4)),
+			Command: objs(cmd("p1", "setRate", "rate", 1)),
+			Send:    objs(tr.status(2, "ready", matchOf("matched", 0))),
+			State:   state("room", 4, "media", "Ronin", "choice", choice("", "ronin"), "player", "ready"),
+		})
+		add(tr)
+	}
+
+	// SDK.md §9.1, §10.2, §14: Heat is in flight and Ronin waits when the connection drops. The reconnect's joined
+	// starts Heat's epoch, which answers the one in flight and is own media, but lists Ben as host: the waiting Ronin
+	// is dropped, and nothing goes out but the status.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a waiting setMedia is dropped when the answer of the one in flight finds the party no longer host", s)
+		tr.hostJoined()
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{
+			Send: objs(o("type", "setMedia", "media", heat(), "positionMs", 0)),
+		})
+		tr.do(call("setMedia", "media", rsRonin(), "ref", "ronin"), out{})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		back := newRoom(5, tr.relayNow(), ann.reported("loading", matchOf("matched", 0)), ben)
+		back.Epoch, back.Phase = 1, "paused"
+		tr.do(recv(joinedMsg("ann", back, heat(), tr.relayNow())), out{
+			Event: objs(evJoined("ben")),
+			Send:  objs(tr.status(1, "loading", matchOf("matched", 0))),
+			State: state("connection", "connected", "room", 5, "isHost", false, "media", "Heat",
+				"choice", choice("", "heat"), "match", matchOf("matched", 0)),
+		})
+		add(tr)
+	}
+
+	// SDK.md §8, §10.2, §14: a guest media setter's setMedia is lost on a drop. The same-epoch joined keeps
+	// mediaControl everyone, so it goes again right after the status. Lost again, it stops being pending without being
+	// sent when the next joined says mediaControl host. Each drop schedules attempt 1, 250 ms later.
+	{
+		s := setup()
+		s.Random = []float64{0, 0}
+		tr := newTrace("a guest's setMedia lost on a drop goes again while the joined says mediaControl everyone, and not once it says host", s)
+		room := newRoom(4, 990_000, ben, ann)
+		room.MediaControl = "everyone"
+		tr.guestJoined(trCode, room, nil)
+		heatMsg := o("type", "setMedia", "media", heat(), "positionMs", 0)
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{Send: objs(heatMsg)})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev = 5
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{
+			Send:  objs(tr.status(0, "idle", nil), heatMsg),
+			State: state("connection", "connected", "room", 5, "canSetMedia", true),
+		})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev, room.MediaControl = 6, "host"
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{
+			Send:  objs(tr.status(0, "idle", nil)),
+			State: state("connection", "connected", "room", 6, "canSetMedia", false),
+		})
+		add(tr)
+	}
+
+	// SDK.md §9.1, §10.2, §12, §14, SPEC.md §8: with Heat playing, the host clears it, shares Ronin, which goes out at
+	// once, and then Alien, which waits. The clear's epoch, null media under Ann's own action, doesn't answer Ronin:
+	// Alien still waits. Ronin's epoch, with Ann's action, does: it is own media, and Alien goes out. Alien is lost on
+	// a drop; the joined has Ronin's epoch, so Alien goes again after the status, and its epoch is own media.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a clear's epoch doesn't answer the setMedia in flight; that setMedia's own epoch does", s)
+		room := tr.hostJoined()
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{
+			Send: objs(o("type", "setMedia", "media", heat(), "positionMs", 0)),
+		})
+		room.Rev, room.Epoch, room.Phase, room.AtMs, room.WaitingOn = 2, 1, "waiting", tr.relayNow(), []string{"ann"}
+		tr.do(recv(room.withMedia(heat()).acted("media", "ann").msg()), out{
+			Event: objs(evAction("media", "ann", true, 2)),
+			Send:  objs(tr.status(1, "loading", matchOf("matched", 0))),
+			State: state("room", 2, "choice", choice("", "heat")),
+		})
+		tr.do(advance(1000), out{})
+		roninMsg := o("type", "setMedia", "media", rsRonin(), "positionMs", 0)
+		alienMsg := o("type", "setMedia", "media", rsAlien(), "positionMs", 0)
+		tr.do(call("clearMedia"), out{Send: objs(o("type", "clearMedia"))})
+		tr.do(call("setMedia", "media", rsRonin(), "ref", "ronin"), out{Send: objs(roninMsg)})
+		tr.do(call("setMedia", "media", rsAlien(), "ref", "alien"), out{})
+		room.Rev, room.Epoch, room.Phase, room.AtMs, room.WaitingOn = 3, 2, "idle", tr.relayNow(), []string{}
+		tr.do(recv(room.withMedia(nil).acted("media", "ann").msg()), out{
+			Event: objs(evAction("media", "ann", true, 3)),
+			Send:  objs(tr.status(2, "idle", nil)),
+			State: state("room", 3, "media", nil, "match", nil, "choice", nil),
+		})
+		room.Rev, room.Epoch, room.Phase, room.WaitingOn = 4, 3, "waiting", []string{"ann"}
+		tr.do(recv(room.withMedia(rsRonin()).acted("media", "ann").msg()), out{
+			Event: objs(evAction("media", "ann", true, 4)),
+			Send:  objs(alienMsg, tr.status(3, "loading", matchOf("matched", 0))),
+			State: state("room", 4, "media", "Ronin", "match", matchOf("matched", 0), "choice", choice("", "ronin")),
+		})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		back := newRoom(5, tr.relayNow(), annHost.reported("loading", matchOf("matched", 0)))
+		back.Epoch, back.Phase = 3, "paused"
+		tr.do(recv(joinedMsg("ann", back, rsRonin(), tr.relayNow())), out{
+			Send:  objs(tr.status(3, "loading", matchOf("matched", 0)), alienMsg),
+			State: state("connection", "connected", "room", 5, "choice", choice("", "ronin")),
+		})
+		back.Rev, back.Epoch, back.Phase, back.AtMs, back.WaitingOn = 6, 4, "waiting", tr.relayNow(), []string{"ann"}
+		tr.do(recv(back.withMedia(rsAlien()).acted("media", "ann").msg()), out{
+			Event: objs(evAction("media", "ann", true, 6)),
+			Send:  objs(tr.status(4, "loading", matchOf("matched", 0))),
+			State: state("room", 6, "media", "Alien", "choice", choice("", "alien")),
+		})
+		add(tr)
+	}
+
+	// SDK.md §10.2, §12, §14: the host shares Heat and then clears it, and the drop loses both. The same-epoch joined
+	// doesn't answer Heat, and the clear came after it, so it isn't sent again: nothing is pending, and the next
+	// setMedia goes out at once.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a setMedia followed by clearMedia isn't sent again when a resume finds it unanswered", s)
+		room := tr.hostJoined()
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{
+			Send: objs(o("type", "setMedia", "media", heat(), "positionMs", 0)),
+		})
+		tr.do(call("clearMedia"), out{Send: objs(o("type", "clearMedia"))})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev = 2
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{
+			Send:  objs(tr.status(0, "idle", nil)),
+			State: state("connection", "connected", "room", 2, "media", nil),
+		})
+		tr.do(call("setMedia", "media", rsRonin(), "ref", "ronin"), out{
+			Send: objs(o("type", "setMedia", "media", rsRonin(), "positionMs", 0)),
+		})
+		add(tr)
+	}
+
+	// SDK.md §10.2, §14: the host shares Heat, clears it and shares Ronin, which waits for Heat's answer. The relay
+	// applied Heat and the clear, and the drop loses both answers. The joined's epoch has no media, so it doesn't
+	// answer Heat, and Heat isn't sent again since the clear followed it; Ronin, asked for after the clear, goes out
+	// right after the status.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a setMedia made after a clear goes out after a resume that finds the one before the clear unanswered", s)
+		room := tr.hostJoined()
+		tr.do(call("setMedia", "media", heat(), "ref", "heat"), out{
+			Send: objs(o("type", "setMedia", "media", heat(), "positionMs", 0)),
+		})
+		tr.do(call("clearMedia"), out{Send: objs(o("type", "clearMedia"))})
+		tr.do(call("setMedia", "media", rsRonin(), "ref", "ronin"), out{})
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		room.Rev, room.Epoch = 4, 2
+		tr.do(recv(joinedMsg("ann", room, nil, tr.relayNow())), out{
+			Send:  objs(tr.status(2, "idle", nil), o("type", "setMedia", "media", rsRonin(), "positionMs", 0)),
+			State: state("connection", "connected", "room", 4, "media", nil),
+		})
+		add(tr)
+	}
+
 	// SDK.md §8, §9.1, §10.2, §13, §14: a reconnect's joined whose epoch differs runs a new epoch: the offset set
 	// while reconnecting goes back to 0, the choice and candidates clear, the bound adapter unbinds and pauses once,
 	// and the other participant's media starts a search; the status right after joined reports it.
@@ -601,6 +878,54 @@ func partyResumeTraces() []Case {
 		})
 		tr.do(o("answer", objs()), out{State: state("match", matchOf("unavailable"), "player", "idle")})
 		tr.do(advance(250), out{Send: objs(tr.status(3, "idle", matchOf("unavailable")))})
+		add(tr)
+	}
+
+	// SDK.md §7.3, §9.1, §13, §14, SPEC.md §14: a relay restored from an older state can number other media's epoch as
+	// the one the party had. A reconnect's joined with the same epoch 2 but Ronin instead of Heat runs a new epoch as
+	// another number would: the offset goes back to 0, the choice clears, the bound adapter unbinds and pauses once,
+	// and a search starts.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a reconnect's joined with the same epoch but other media runs a new epoch", s)
+		tr.guestFollowing("host", false)
+		tr.do(drop(1006), rsReconnecting())
+		tr.do(call("setOffset", "ms", 100), out{State: state("offsetMs", 100)})
+		tr.rsAttempt(250, trURL)
+		back := newRoom(9, tr.relayNow(), ben.reported("loading", matchOf("matched", 0)),
+			ann.reported("ready", matchOf("matched", 500)))
+		back.Epoch, back.Phase = 2, "paused"
+		tr.do(recv(joinedMsg("ann", back, rsRonin(), tr.relayNow())), out{
+			Command:  objs(cmd("p1", "pause")),
+			Resolver: objs(o("resolve", "Ronin")),
+			Send:     objs(tr.status(2, "loading", matchOf("searching"))),
+			State: state("connection", "connected", "room", 9, "media", "Ronin", "offsetMs", 0,
+				"match", matchOf("searching"), "choice", nil, "candidates", objs(), "player", "loading"),
+		})
+		tr.do(o("answer", objs()), out{State: state("match", matchOf("unavailable"), "player", "idle")})
+		tr.do(advance(250), out{Send: objs(tr.status(2, "idle", matchOf("unavailable")))})
+		add(tr)
+	}
+
+	// SDK.md §7.3, §9.1, §10.2, §14, SPEC.md §14: null media differs from any descriptor. A reconnect's joined with the
+	// same epoch 2 and no media runs a new epoch: match becomes null, the bound adapter unbinds and pauses once, and
+	// the player is idle.
+	{
+		s := setup()
+		s.Random = []float64{0}
+		tr := newTrace("a reconnect's joined with the same epoch and no media runs a new epoch", s)
+		tr.guestFollowing("host", false)
+		tr.do(drop(1006), rsReconnecting())
+		tr.rsAttempt(250, trURL)
+		back := newRoom(9, tr.relayNow(), ben, ann.reported("ready", matchOf("matched", 500)))
+		back.Epoch = 2
+		tr.do(recv(joinedMsg("ann", back, nil, tr.relayNow())), out{
+			Command: objs(cmd("p1", "pause")),
+			Send:    objs(tr.status(2, "idle", nil)),
+			State: state("connection", "connected", "room", 9, "media", nil, "match", nil, "choice", nil,
+				"player", "idle"),
+		})
 		add(tr)
 	}
 

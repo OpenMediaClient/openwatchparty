@@ -205,13 +205,16 @@ type snap struct {
 	Rev          int64    `json:"rev"`
 	Code         string   `json:"code"`
 	Epoch        int64    `json:"epoch"`
+	HoldRev      *int64   `json:"holdRev,omitempty"` // nil as from a relay that predates it (SPEC.md §9.1)
 	Phase        string   `json:"phase"`
 	PositionMs   int64    `json:"positionMs"`
 	AtMs         int64    `json:"atMs"`
 	Rate         float64  `json:"rate"`
 	Control      string   `json:"control"`
+	MediaControl string   `json:"mediaControl,omitempty"` // empty as from a relay that predates it (SPEC.md §9.1)
 	Locked       bool     `json:"locked"`
 	WaitingOn    []string `json:"waitingOn"`
+	Autoplay     *bool    `json:"autoplay,omitempty"` // nil as from a relay that predates it (SPEC.md §9.1)
 	Participants []peer   `json:"participants"`
 	// Action and Media are a `room` message's own members (SPEC.md §8.2): absent unless set.
 	Action obj `json:"action,omitempty"`
@@ -242,6 +245,26 @@ func (s snap) withMedia(media *Media) snap {
 	if media != nil {
 		s.Media = media
 	}
+	return s
+}
+
+// holding is s with the hold revision h (SPEC.md §12.3).
+func (s snap) holding(h int64) snap {
+	s.HoldRev = &h
+	return s
+}
+
+// held is the status st as sent while following s: with s's holdRev, and without one when s has none (SDK.md §10.1).
+func (s snap) held(st obj) obj {
+	if s.HoldRev == nil {
+		return st
+	}
+	return append(slices.Clone(st), kv{"holdRev", *s.HoldRev})
+}
+
+// autoplaying is s with autoplay a (SPEC.md §7.10, §12.6).
+func (s snap) autoplaying(a bool) snap {
+	s.Autoplay = &a
 	return s
 }
 
@@ -358,10 +381,10 @@ func (t *trace) guestJoined(typed string, room snap, media *Media) {
 	})
 	res := out{Done: objs(done("c1")), State: state("connection", "connected", "peerId", "ann", "room", room.Rev)}
 	if media == nil {
-		res.Send = objs(t.status(0, "idle", nil))
+		res.Send = objs(room.held(t.status(0, "idle", nil)))
 	} else {
 		res.Resolver = objs(o("resolve", media.Title))
-		res.Send = objs(t.status(room.Epoch, "loading", matchOf("searching")))
+		res.Send = objs(room.held(t.status(room.Epoch, "loading", matchOf("searching"))))
 		res.State = append(res.State, o("player", "loading", "match", matchOf("searching"))...)
 	}
 	t.do(recv(joinedMsg("ann", room, media, t.relayNow())), res)
@@ -376,18 +399,22 @@ func playingRoom(control string) snap {
 }
 
 // guestFollowing joins playingRoom with player p1 attached before the match, as an app that opens state.choice
-// would. The resolver's one candidate is 500 ms longer than Heat: matched, the adapter binds (SDK.md §9.5, §10.2),
-// the bind's setRate runs first, then the step seeks 250 ms ahead of the room and plays (§11.1, §11.2). The status
-// waits for the 250 ms spacing after joined's and goes out with the values of that moment (§10.3). It ends at local
-// 250 with p1 at 610500 playing and the room at 610250. playThrows makes p1 refuse to play.
+// would, at the room's position. The resolver's one candidate is 500 ms longer than Heat: matched, the adapter binds
+// (SDK.md §9.5, §10.2), the bind's setRate runs first, then the step plays, in sync (§11.1, §11.2). The status waits
+// for the 250 ms spacing after joined's and goes out with the values of that moment (§10.3). It ends at local 250
+// with p1 at 610250 playing, as the room. playThrows makes p1 refuse to play.
 func (t *trace) guestFollowing(control string, playThrows bool) snap {
-	room := playingRoom(control)
+	return t.guestFollowingIn(playingRoom(control), playThrows)
+}
+
+// guestFollowingIn is guestFollowing with the room a guest joins.
+func (t *trace) guestFollowingIn(room snap, playThrows bool) snap {
 	t.guestJoined(trCode, room, heat())
-	t.do(player("p1", "positionMs", 0, "paused", true, "durationMs", heatMs+500, "canSetRate", true,
+	t.do(player("p1", "positionMs", 610_000, "paused", true, "durationMs", heatMs+500, "canSetRate", true,
 		"playThrows", playThrows), out{})
 	t.do(call("attachPlayer", "player", "p1", "ref", "heat-a"), out{})
 	res := out{
-		Command: objs(cmd("p1", "setRate", "rate", 1), cmd("p1", "seek", "positionMs", 610_250), cmd("p1", "play")),
+		Command: objs(cmd("p1", "setRate", "rate", 1), cmd("p1", "play")),
 		State: state("match", matchOf("matched", 500), "choice", choice("heat-a", "heat-a"),
 			"candidates", objs(ranked("heat-a", 500))),
 	}
@@ -398,7 +425,7 @@ func (t *trace) guestFollowing(control string, playThrows bool) snap {
 	}
 	res.State = append(res.State, kv{"player", reported})
 	t.do(answer(candidate("heat-a", "durationMs", heatMs+500)), res)
-	t.do(advance(250), out{Send: objs(t.status(2, reported, matchOf("matched", 500)))})
+	t.do(advance(250), out{Send: objs(room.held(t.status(2, reported, matchOf("matched", 500))))})
 	return room
 }
 
@@ -419,15 +446,16 @@ func partyTable() Table {
 		add(tr)
 	}
 
-	// SDK.md §4.1, §7.2, §12, §15: join sends the normalized code; checks run member, media, then controller, and host
-	// commands need the host; participant events come joined first, then left, then the action; a promotion makes
-	// this party host.
+	// SDK.md §4.1, §7.2, §8, §12, §15: join sends the normalized code; checks run member, media, then controller, and
+	// host commands need the host; participant events come joined first, then left, then the action; a promotion makes
+	// this party host, controller and media setter, and its setMediaControl goes out.
 	{
 		tr := newTrace("join sends the normalized code; command checks; participant and host events in order", setup())
 		room := newRoom(4, 990_000, ben, ann)
 		tr.guestJoined("k7m-q2x", room, nil)
 		tr.do(call("play", "id", "c2"), out{Done: objs(done("c2", "error", "invalid_message"))})
 		tr.do(call("setControl", "id", "c3", "mode", "everyone"), out{Done: objs(done("c3", "error", "forbidden"))})
+		tr.do(call("setMediaControl", "id", "c4", "mode", "everyone"), out{Done: objs(done("c4", "error", "forbidden"))})
 		room.Rev = 5
 		room.Participants = []peer{ben, ann, cat}
 		tr.do(recv(room.msg()), out{Event: objs(evJoined("cat")), State: state("room", 5)})
@@ -437,7 +465,10 @@ func partyTable() Table {
 		room.Participants = []peer{host, cat}
 		tr.do(recv(room.acted("host", nil).msg()), out{
 			Event: objs(evLeft("ben"), evAction("host", nil, false, 6)),
-			State: state("room", 6, "isHost", true, "canControl", true),
+			State: state("room", 6, "isHost", true, "canControl", true, "canSetMedia", true),
+		})
+		tr.do(call("setMediaControl", "mode", "everyone"), out{
+			Send: objs(o("type", "setMediaControl", "mode", "everyone")),
 		})
 		add(tr)
 	}
@@ -476,11 +507,11 @@ func partyTable() Table {
 		add(tr)
 	}
 
-	// SDK.md §10.2, §11.1, §11.2: an adapter attached before the match binds when the choice is published; the step
-	// seeks to the room position + 250 and plays; drift 600 ms after playerChanged() nudges at 0.96; the nudge ends
-	// with the room's rate once the drift is under 150 ms (at local 12000: 140 ms).
+	// SDK.md §10.2, §11.1, §11.2: an adapter attached before the match binds when the choice is published and plays;
+	// drift 600 ms after playerChanged() nudges at 0.96; the nudge ends with the room's rate once the drift is under
+	// 150 ms (at local 12000: 140 ms).
 	{
-		tr := newTrace("guest: binds on the match, seeks with the lead and plays, nudges at 0.96 until under 150 ms", setup())
+		tr := newTrace("guest: binds on the match and plays, nudges at 0.96 until under 150 ms", setup())
 		tr.guestFollowing("host", false)
 		tr.do(advance(250), out{State: state("roomPositionMs", 610_500)})
 		tr.do(player("p1", "positionMs", 611_100), out{})
@@ -498,13 +529,13 @@ func partyTable() Table {
 		room := tr.guestFollowing("everyone", false)
 		tr.do(call("pause"), out{
 			Command: objs(cmd("p1", "pause")),
-			Send:    objs(o("type", "pause", "positionMs", 610_500)),
+			Send:    objs(o("type", "pause", "positionMs", 610_250)),
 		})
 		tr.do(advance(250), out{})
 		room.Rev = 8
 		room = room.withPeer(1, ann.reported("ready", matchOf("matched", 500)))
 		tr.do(recv(room.msg()), out{State: state("room", 8)})
-		room.Rev, room.Phase, room.PositionMs = 9, "paused", 610_500
+		room.Rev, room.Phase, room.PositionMs = 9, "paused", 610_250
 		tr.do(recv(room.acted("pause", "ann").msg()), out{
 			Event: objs(evAction("pause", "ann", true, 9)),
 			State: state("room", 9, "player", "ready"),
@@ -514,19 +545,20 @@ func partyTable() Table {
 	}
 
 	// SDK.md §10.2 rule 8, §11.2, §15: a step's play that throws while the adapter reads paused blocks the player:
-	// loading, and PlayBlocked once; the next step plays again without another event; the adapter reading not paused
-	// unblocks it, so the next tick reports ready.
+	// loading, and PlayBlocked once; the next step, 500 ms behind the room, nudges and plays again without another
+	// event; the adapter reading not paused unblocks it, so the next tick reports ready.
 	{
 		tr := newTrace("a refused play reports loading and emits PlayBlocked once; reading not paused makes it ready", setup())
 		tr.guestFollowing("host", true)
-		tr.do(advance(250), out{Command: objs(cmd("p1", "play"))})
+		tr.do(advance(250), out{Command: objs(cmd("p1", "setRate", "rate", 1.04), cmd("p1", "play"))})
 		tr.do(player("p1", "paused", false, "playThrows", false), out{})
 		tr.do(advance(500), out{Send: objs(tr.status(2, "ready", matchOf("matched", 500)))})
 		add(tr)
 	}
 
-	// SDK.md §10.2 rule 5, §10.3, §11.1: a seek the SDK issued makes the player loading while it runs; a step
-	// requested meanwhile, by playerChanged() or the tick, waits for the lane and runs once when the seek finishes.
+	// SDK.md §10.2 rule 5, §10.3, §11.1, §11.2: a catch-up's pause and the seek queued behind it make the player
+	// loading while they run; a step requested meanwhile, by playerChanged() or the tick, waits for the lane, and the
+	// lane runs one step when it empties: the seek landed 250 ms behind the room, within the deadband, so it plays.
 	{
 		tr := newTrace("a step requested while a command runs happens when it finishes, not at the next tick", setup())
 		tr.guestFollowing("host", false)
@@ -534,15 +566,14 @@ func partyTable() Table {
 		tr.do(hold("p1"), out{})
 		tr.do(player("p1", "positionMs", 618_000), out{})
 		tr.do(call("playerChanged"), out{
-			Command: objs(cmd("p1", "seek", "positionMs", 612_500)),
+			Command: objs(cmd("p1", "pause")),
 			Send:    objs(tr.status(2, "loading", matchOf("matched", 500))),
 			State:   state("player", "loading"),
 		})
-		tr.do(player("p1", "paused", true), out{})
 		tr.do(call("playerChanged"), out{})
 		tr.do(advance(500), out{})
 		tr.do(finish("p1"), out{
-			Command: objs(cmd("p1", "play")),
+			Command: objs(cmd("p1", "seek", "positionMs", 612_500), cmd("p1", "play")),
 			Send:    objs(tr.status(2, "ready", matchOf("matched", 500))),
 			State:   state("player", "ready"),
 		})

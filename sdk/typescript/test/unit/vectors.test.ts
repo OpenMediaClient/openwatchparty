@@ -109,11 +109,17 @@ const runners: Record<string, (input: Json) => Json | Promise<Json>> = {
       player: { ...input.player, seekAccuracyMs: input.player.seekAccuracyMs ?? 0 },
       nudging: input.nudging,
       sinceSeekMs: input.sinceSeekMs,
+      seekTookMs: input.seekTookMs,
+      playTookMs: input.playTookMs,
+      catchingUp: input.catchingUp,
+      catchUps: input.catchUps,
     });
     return {
       actions: out.actions.map((a) => (a.do === "setRate" ? { do: "setRate", rate: round6(a.rate) } : a)),
       nudging: out.nudging,
       playInMs: out.playInMs,
+      catchingUp: out.catchingUp,
+      catchUps: out.catchUps,
     };
   },
 

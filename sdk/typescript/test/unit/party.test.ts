@@ -499,7 +499,7 @@ test("attaching a refusing adapter with another ref unbinds it and ends blocked;
 
 /** The parts of an HTMLMediaElement that attachVideo uses. */
 class FakeVideo extends EventTarget {
-  currentTime = 0;
+  currentSrc = "https://media.test/a.mp4";
   duration = 60;
   paused = true;
   ended = false;
@@ -509,6 +509,25 @@ class FakeVideo extends EventTarget {
   allowed = true;
   /** What an allowed `play()` returns: a browser settles it once playback runs. */
   started: Promise<void> = Promise.resolve();
+  /**
+   * Whether writing currentTime seeks as a browser does: seeking at once, the seeking event as a task of its own, and
+   * seeked at `land()`. Tests that leave it off dispatch the events themselves.
+   */
+  seeks = false;
+  #time = 0;
+  get currentTime(): number {
+    return this.#time;
+  }
+  set currentTime(seconds: number) {
+    this.#time = seconds;
+    if (!this.seeks) return;
+    this.seeking = true;
+    setImmediate(() => this.dispatchEvent(new Event("seeking")));
+  }
+  land(): void {
+    this.seeking = false;
+    this.dispatchEvent(new Event("seeked"));
+  }
   #rate = 1;
   get playbackRate(): number {
     return this.#rate;
@@ -568,6 +587,80 @@ test("after the element pauses itself at its end, the first press on its play is
   video.dispatchEvent(new Event("play"));
   assert.deepEqual(sockets[0]!.types().filter((t) => t === "pause" || t === "play"), ["play"]);
   assert.equal(video.paused, true, "the element waits for the room");
+  party.leave();
+});
+
+test("videoAdapter's seek resolves when the element lands, and rejects when it doesn't land within 10 s or loses its source", async () => {
+  const video = new FakeVideo();
+  video.seeks = true;
+  const adapter = videoAdapter(video as unknown as HTMLMediaElement);
+  const outcome = (seek: Promise<void> | void) => {
+    let result = "pending";
+    void Promise.resolve(seek).then(() => (result = "landed"), () => (result = "failed"));
+    return () => result;
+  };
+  const landed = outcome(adapter.seek(5_000));
+  await advance(9_000);
+  // A seeked queued before a later seek started comes while the element still seeks.
+  video.dispatchEvent(new Event("seeked"));
+  await settle();
+  assert.equal(landed(), "pending");
+  video.land();
+  await settle();
+  assert.equal(landed(), "landed");
+  const slow = outcome(adapter.seek(20_000));
+  await advance(10_000);
+  assert.equal(slow(), "failed", "a seek still running when the guard expires didn't land");
+  video.land();
+  const emptied = outcome(adapter.seek(30_000));
+  video.dispatchEvent(new Event("emptied"));
+  await settle();
+  assert.equal(emptied(), "failed");
+});
+
+test("videoAdapter keeps a stall the SDK paused in buffering until the element has data to play on", () => {
+  const video = new FakeVideo();
+  const adapter = videoAdapter(video as unknown as HTMLMediaElement);
+  // A frame, but nothing to play on with.
+  video.readyState = 2;
+  assert.equal(adapter.buffering, false, "a paused element that never ran into the stall isn't buffering");
+  video.paused = false;
+  assert.equal(adapter.buffering, true);
+  void adapter.pause();
+  assert.equal(adapter.buffering, true, "pausing doesn't bring any data");
+  video.readyState = 3;
+  assert.equal(adapter.buffering, false);
+  video.readyState = 2;
+  assert.equal(adapter.buffering, false, "the stall was resolved");
+  video.paused = false;
+  assert.equal(adapter.buffering, true);
+  void adapter.pause();
+  video.currentSrc = "https://media.test/b.mp4";
+  assert.equal(adapter.buffering, false, "another source ends the stall");
+});
+
+test("attachVideo: an element the SDK pauses in a stall is loading until it has data, not ready", async () => {
+  const { party, sockets } = await partyWithMedia();
+  await party.choose({ id: "A", ref: "A", durationMs: 60_000 });
+  const video = new FakeVideo();
+  video.readyState = 2;
+  attachVideo(party, video as unknown as HTMLMediaElement, "A");
+  sockets[0]!.deliver({ type: "room", ...joinedMessage().room, rev: 3, epoch: 1, phase: "playing", atMs: Date.now() });
+  await settle();
+  assert.equal(video.paused, false);
+  assert.equal(party.state.player, "buffering");
+  // The relay stalls the room on this player, and the SDK pauses the element.
+  const stall = { kind: "stall", by: "p1" };
+  const waiting = { phase: "waiting", waitingOn: ["p1"], atMs: Date.now(), action: stall };
+  sockets[0]!.deliver({ type: "room", ...joinedMessage().room, rev: 4, epoch: 1, ...waiting });
+  await settle();
+  assert.equal(video.paused, true);
+  assert.equal(party.state.player, "loading");
+  await advance(1000);
+  assert.equal(party.state.player, "loading");
+  video.readyState = 4;
+  video.dispatchEvent(new Event("canplay"));
+  assert.equal(party.state.player, "ready");
   party.leave();
 });
 
@@ -665,5 +758,100 @@ test("while the user drags the seek bar, attachVideo sends one seek per 250 ms, 
   assert.deepEqual(seeks(), [10_000, 14_000, 18_000], "the final position once its 250 ms are up");
   await advance(3000);
   assert.deepEqual(seeks(), [10_000, 14_000, 18_000]);
+  party.leave();
+});
+
+test("a drag that comes back to where it started sends that position last, and a later seek there is sent too", async () => {
+  const { party, sockets } = await partyWithMedia();
+  await party.choose({ id: "A", ref: "A", durationMs: 60_000 });
+  const video = new FakeVideo();
+  attachVideo(party, video as unknown as HTMLMediaElement, "A");
+  await settle();
+  const seeks = () => sockets[0]!.sent.filter((m) => m["type"] === "seek").map((m) => m["positionMs"]);
+  const drag = (seconds: number) => {
+    video.currentTime = seconds;
+    video.dispatchEvent(new Event("seeking"));
+  };
+  drag(10);
+  await advance(100);
+  drag(12);
+  await advance(100);
+  drag(10);
+  video.dispatchEvent(new Event("seeked"));
+  await advance(50);
+  assert.deepEqual(seeks(), [10_000, 10_000], "the final position, 250 ms after the first");
+  await advance(3000);
+  drag(10);
+  assert.deepEqual(seeks(), [10_000, 10_000, 10_000]);
+  party.leave();
+});
+
+test("attachVideo doesn't send back the SDK's own seek, and sends the user's seek to the same position after it lands", async () => {
+  const { party, sockets } = await partyWithMedia();
+  await party.choose({ id: "A", ref: "A", durationMs: 60_000 });
+  const video = new FakeVideo();
+  video.seeks = true;
+  attachVideo(party, video as unknown as HTMLMediaElement, "A");
+  sockets[0]!.deliver({ type: "room", ...joinedMessage().room, rev: 3, epoch: 1, phase: "paused", positionMs: 30_000 });
+  await settle();
+  assert.equal(video.currentTime, 30);
+  const seeks = () => sockets[0]!.sent.filter((m) => m["type"] === "seek").map((m) => m["positionMs"]);
+  assert.deepEqual(seeks(), []);
+  video.land();
+  await settle();
+  // The user seeks the element to the same position.
+  video.currentTime = 30;
+  await settle();
+  assert.deepEqual(seeks(), [30_000]);
+  party.leave();
+});
+
+test("a drag during the SDK's own seek that comes back to that seek's target sends the target last", async () => {
+  const { party, sockets } = await partyWithMedia();
+  await party.choose({ id: "A", ref: "A", durationMs: 60_000 });
+  const video = new FakeVideo();
+  video.seeks = true;
+  attachVideo(party, video as unknown as HTMLMediaElement, "A");
+  sockets[0]!.deliver({ type: "room", ...joinedMessage().room, rev: 3, epoch: 1, phase: "paused", positionMs: 30_000 });
+  await settle();
+  assert.equal(video.currentTime, 30, "the SDK's seek runs");
+  const seeks = () => sockets[0]!.sent.filter((m) => m["type"] === "seek").map((m) => m["positionMs"]);
+  // Before it lands, the user drags to 12 s and back to 30 s.
+  video.currentTime = 12;
+  await settle();
+  await advance(100);
+  video.currentTime = 30;
+  await settle();
+  await advance(150);
+  assert.deepEqual(seeks(), [12_000, 30_000], "the final position, 250 ms after the first");
+  // Every seek lands; the element ends where the user left it.
+  for (let i = 0; i < 5 && video.seeking; i++) {
+    video.land();
+    await settle();
+  }
+  assert.equal(video.currentTime, 30);
+  party.leave();
+});
+
+test("a state listener that leaves on connecting makes create reject with cancelled and opens no socket", async () => {
+  const { party, sockets } = setup();
+  party.on("state", (s) => {
+    if (s.connection === "connecting") party.leave();
+  });
+  await assert.rejects(party.create(), { code: "cancelled" });
+  assert.equal(sockets.length, 0);
+  assert.equal(party.state.connection, "idle");
+});
+
+test("a listener that changes the state while being notified doesn't leave a later listener on the older state", async () => {
+  const { party, sockets } = await partyWithMedia();
+  party.on("state", (s) => {
+    if (s.room?.rev === 3 && s.offsetMs === 0) party.setOffset(200);
+  });
+  const offsets: number[] = [];
+  party.on("state", (s) => offsets.push(s.offsetMs));
+  sockets[0]!.deliver({ type: "room", ...joinedMessage().room, rev: 3, epoch: 1, phase: "paused", positionMs: 5000 });
+  assert.deepEqual(offsets, [0, 200]);
+  assert.equal(party.state.offsetMs, 200);
   party.leave();
 });

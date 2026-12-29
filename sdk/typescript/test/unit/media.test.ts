@@ -10,11 +10,12 @@ import { REPO } from "../paths.ts";
 const EXAMPLES = `${REPO}spec/examples/`;
 
 // Every descriptor example of spec/examples/, alone or as the `media` of a setMedia. Examples that break a rule of the
-// JSON text (duplicate keys, invalid UTF-8) are left out: a parsed object can't carry those faults.
+// JSON text (duplicate keys, invalid UTF-8) are left out: a parsed object can't carry those faults. So are setMedia
+// examples whose fault is outside the descriptor (autoplay).
 function descriptors(dir: "valid" | "invalid"): [string, unknown][] {
   const out: [string, unknown][] = [];
   for (const f of readdirSync(EXAMPLES + dir)) {
-    if (!/^(descriptor|setMedia)\./.test(f) || /duplicate|invalid-utf8/.test(f)) continue;
+    if (!/^(descriptor|setMedia)\./.test(f) || /duplicate|invalid-utf8|autoplay/.test(f)) continue;
     const doc = JSON.parse(readFileSync(`${EXAMPLES}${dir}/${f}`, "utf8"));
     if (f.startsWith("descriptor.")) out.push([f, doc]);
     else if ("media" in doc) out.push([f, doc.media]);
@@ -76,6 +77,16 @@ test("descriptors compare as JSON values, member order ignored", () => {
   const b: Media = { durationMs: 1, ids: { tmdb: "949", imdb: "tt0113277" }, year: 1995, title: "Heat", kind: "movie" };
   assert.ok(mediaEquals(a, b));
   assert.ok(!mediaEquals(a, { ...b, year: 1996 }));
+});
+
+test("empty ids and series ids compare equal to absent ones, and an empty ext does not", () => {
+  const series = { title: "The Wire" };
+  const a: Media = { kind: "episode", title: "The Target", series, season: 1, episode: 1, durationMs: 1 };
+  assert.ok(mediaEquals(a, { ...a, ids: {} }));
+  assert.ok(mediaEquals({ ...a, ids: {} }, a));
+  assert.ok(mediaEquals(a, { ...a, series: { ...series, ids: {} } }));
+  assert.ok(!mediaEquals(a, { ...a, ids: { imdb: "tt0749451" } }));
+  assert.ok(!mediaEquals(a, { ...a, ext: {} }));
 });
 
 test("formatCode shows a code in two groups", () => {

@@ -405,6 +405,8 @@ type command struct {
 	offsetMs int64
 	rttMs    int64
 	hasRtt   bool
+	holdRev  int64
+	hasHold  bool
 
 	positionMs  int64 // pause, seek, setMedia
 	hasPosition bool
@@ -414,11 +416,12 @@ type command struct {
 	mode        string
 	peerID      string
 	locked      bool
+	autoplay    bool // setMedia
 }
 
 var roomCommands = map[string]bool{
 	"status": true, "play": true, "pause": true, "seek": true, "rate": true, "setMedia": true, "clearMedia": true,
-	"setControl": true, "transferHost": true, "kick": true, "lock": true, "leave": true, "end": true,
+	"setControl": true, "setMediaControl": true, "transferHost": true, "kick": true, "lock": true, "leave": true, "end": true,
 }
 
 func parseCommand(typ string, f fields) (*command, *relayError) {
@@ -431,6 +434,7 @@ func parseCommand(typ string, f fields) (*command, *relayError) {
 		cmd.match = a.match()
 		cmd.offsetMs = a.between("offsetMs", -maxDurationMs, maxDurationMs)
 		cmd.rttMs, cmd.hasRtt = a.optInteger("rttMs", 0)
+		cmd.holdRev, cmd.hasHold = a.optInteger("holdRev", 0)
 	case "pause":
 		cmd.positionMs, cmd.hasPosition = a.optInteger("positionMs", 0)
 	case "seek":
@@ -445,7 +449,9 @@ func parseCommand(typ string, f fields) (*command, *relayError) {
 	case "setMedia":
 		cmd.media, cmd.durationMs = a.media()
 		cmd.positionMs, cmd.hasPosition = a.optInteger("positionMs", 0)
-	case "setControl":
+		_, present := f["autoplay"]
+		cmd.autoplay = !present || a.boolean("autoplay")
+	case "setControl", "setMediaControl":
 		cmd.mode = a.enum("mode", controlHost, controlEveryone)
 	case "transferHost", "kick":
 		cmd.peerID = a.str("peerId")
@@ -675,13 +681,16 @@ type snapshot struct {
 	Rev          int64             `json:"rev"`
 	Code         string            `json:"code"`
 	Epoch        int64             `json:"epoch"`
+	HoldRev      int64             `json:"holdRev"`
 	Phase        string            `json:"phase"`
 	PositionMs   int64             `json:"positionMs"`
 	AtMs         int64             `json:"atMs"`
 	Rate         float64           `json:"rate"`
 	Control      string            `json:"control"`
+	MediaControl string            `json:"mediaControl"`
 	Locked       bool              `json:"locked"`
 	WaitingOn    []string          `json:"waitingOn"`
+	Autoplay     bool              `json:"autoplay"`
 	Participants []participantView `json:"participants"`
 }
 

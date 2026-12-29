@@ -20,19 +20,24 @@ const (
 	clockMaxRttMs    = 1000
 	clockStepSlackMs = 100
 
-	driftDeadbandMs  = 350
-	driftNudgeExitMs = 150
-	driftSeekMs      = 2000
-	driftSeekOnlyMs  = 1000
-	nudgeFactor      = 0.04
-	seekLeadMs       = 250
-	seekCooldownMs   = 2000
-	heldSeekMs       = 500
-	endMarginMs      = 1000
-	rateEpsilon      = 0.001
-	matchToleranceMs = 1500
-	maxProbes        = 4
-	probeBudgetMs    = 60000
+	driftDeadbandMs     = 350
+	driftNudgeExitMs    = 150
+	driftSeekMs         = 2000
+	driftSeekOnlyMs     = 1000
+	nudgeFactor         = 0.04
+	seekMarginMs        = 250
+	seekMarginMaxMs     = 5000
+	catchUpWaitMaxMs    = 10000
+	seekCooldownMs      = 2000
+	catchUpRetries      = 3
+	catchUpBackoffMs    = 5000
+	catchUpBackoffMaxMs = 30000
+	heldSeekMs          = 500
+	endMarginMs         = 1000
+	rateEpsilon         = 0.001
+	matchToleranceMs    = 1500
+	maxProbes           = 4
+	probeBudgetMs       = 60000
 )
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -122,19 +127,21 @@ func (c *Clock) Best() (clockSample, bool) {
 // ---------------------------------------------------------------------------------------------------------------------
 // Reconciliation
 
-// Player is what the reconciliation step reads from the local player. SeekAccuracyMs is how far from the requested
-// position a seek may land (an int ≥ 0; 0 when absent).
+// Player is what the reconciliation step reads from the local player. Rate is the applied rate, the last one set
+// successfully on this binding, or nil when it is unknown. SeekAccuracyMs is how far from the requested position a
+// seek may land (an int ≥ 0; 0 when absent).
 type Player struct {
-	PositionMs     int64   `json:"positionMs"`
-	Paused         bool    `json:"paused"`
-	Buffering      bool    `json:"buffering"`
-	DurationMs     *int64  `json:"durationMs"`
-	CanSetRate     bool    `json:"canSetRate"`
-	Rate           float64 `json:"rate"`
-	SeekAccuracyMs int64   `json:"seekAccuracyMs,omitempty"`
+	PositionMs     int64    `json:"positionMs"`
+	Paused         bool     `json:"paused"`
+	Buffering      bool     `json:"buffering"`
+	DurationMs     *int64   `json:"durationMs"`
+	CanSetRate     bool     `json:"canSetRate"`
+	Rate           *float64 `json:"rate"`
+	SeekAccuracyMs int64    `json:"seekAccuracyMs,omitempty"`
 }
 
-// ReconcileIn is one step's input.
+// ReconcileIn is one step's input. SeekTookMs and PlayTookMs are how long the last SDK seek and play on the player
+// took, or nil when none finished; CatchingUp and CatchUps are the catch-up state the previous step returned.
 type ReconcileIn struct {
 	Room        Room   `json:"room"`
 	DurationMs  int64  `json:"durationMs"`
@@ -143,6 +150,10 @@ type ReconcileIn struct {
 	Player      Player `json:"player"`
 	Nudging     bool   `json:"nudging"`
 	SinceSeekMs *int64 `json:"sinceSeekMs"`
+	SeekTookMs  *int64 `json:"seekTookMs"`
+	PlayTookMs  *int64 `json:"playTookMs"`
+	CatchingUp  bool   `json:"catchingUp"`
+	CatchUps    int64  `json:"catchUps"`
 }
 
 type Action struct {
@@ -152,9 +163,11 @@ type Action struct {
 }
 
 type ReconcileOut struct {
-	Actions  []Action `json:"actions"`
-	Nudging  bool     `json:"nudging"`
-	PlayInMs *int64   `json:"playInMs"`
+	Actions    []Action `json:"actions"`
+	Nudging    bool     `json:"nudging"`
+	PlayInMs   *int64   `json:"playInMs"`
+	CatchingUp bool     `json:"catchingUp"`
+	CatchUps   int64    `json:"catchUps"`
 }
 
 // Reconcile is one reconciliation step. Actions come in the order pause, setRate, seek, play. Local position is room
@@ -165,7 +178,24 @@ func Reconcile(in ReconcileIn) ReconcileOut {
 	if r.Phase == "idle" {
 		return out
 	}
-	cooled := in.SinceSeekMs == nil || *in.SinceSeekMs >= seekCooldownMs
+	var took, play int64
+	if in.SeekTookMs != nil {
+		took = *in.SeekTookMs
+	}
+	if in.PlayTookMs != nil {
+		play = *in.PlayTookMs
+	}
+	// The catch-up lands where the room will be once the seek has landed and the player has started, plus a margin.
+	lead := took + play + min(seekMarginMaxMs, max(seekMarginMs, (took+play)/4))
+	cooldown := int64(seekCooldownMs)
+	if in.CatchUps >= catchUpRetries {
+		backoff := int64(catchUpBackoffMs)
+		for i := int64(catchUpRetries); i < in.CatchUps && backoff < catchUpBackoffMaxMs; i++ {
+			backoff *= 2
+		}
+		cooldown = took + min(backoff, catchUpBackoffMaxMs)
+	}
+	cooled := in.SinceSeekMs == nil || *in.SinceSeekMs >= cooldown
 	rate := r.Rate
 	accuracy := p.SeekAccuracyMs
 	hasEnd := p.DurationMs != nil && *p.DurationMs > 0
@@ -181,7 +211,8 @@ func Reconcile(in ReconcileIn) ReconcileOut {
 		return x
 	}
 	setRate := func(rate float64) {
-		if p.CanSetRate && math.Abs(float64(p.Rate-rate)) > rateEpsilon {
+		// An unknown applied rate is always set.
+		if p.CanSetRate && (p.Rate == nil || math.Abs(float64(*p.Rate-rate)) > rateEpsilon) {
 			out.Actions = append(out.Actions, Action{Do: "setRate", Rate: new(round6(rate))})
 		}
 	}
@@ -217,22 +248,41 @@ func Reconcile(in ReconcileIn) ReconcileOut {
 
 	target := max(0, Position(r, in.DurationMs, in.ServerNowMs)+in.OffsetMs)
 	nudging := in.Nudging && p.CanSetRate
+	// Both within the end margin: no seek, and a paused player stays paused only at its file's actual end.
 	if hasEnd && target >= endLimit && p.PositionMs >= endLimit {
 		setRate(rate)
+		if p.Paused && p.PositionMs < *p.DurationMs {
+			out.Actions = append(out.Actions, Action{Do: "play"})
+		}
 		return out
+	}
+	drift := p.PositionMs - target
+	// A catch-up seek landed ahead: the paused player waits for the room to reach it, less the time the player takes to
+	// start, and then plays.
+	out.CatchUps = in.CatchUps
+	if in.CatchingUp && p.Paused && drift > 0 && p.PositionMs <= in.DurationMs+in.OffsetMs {
+		if wait := int64(math.Ceil(float64(drift)/rate)) - play; wait <= catchUpWaitMaxMs {
+			setRate(rate)
+			if wait > 0 {
+				out.PlayInMs = new(wait)
+				out.CatchingUp = true
+				return out
+			}
+			out.Actions = append(out.Actions, Action{Do: "play"})
+			return out
+		}
 	}
 	if p.Buffering {
 		out.Nudging = nudging
 		return out
 	}
-	drift := p.PositionMs - target
 	size := abs(drift)
-	doSeek := false
+	far := false
 	if p.CanSetRate {
 		switch {
 		case size > max(driftSeekMs, accuracy):
 			nudging = false
-			doSeek = cooled
+			far = true
 		case nudging:
 			if size < driftNudgeExitMs {
 				nudging = false
@@ -241,7 +291,28 @@ func Reconcile(in ReconcileIn) ReconcileOut {
 			nudging = true
 		}
 	} else if size > max(driftSeekOnlyMs, accuracy) {
-		doSeek = cooled
+		far = true
+	}
+	if far && cooled {
+		// A catch-up: seek to where the room will be once the seek has landed, as long as the last seek took, and wait
+		// there paused. At the end margin there is nothing to wait for: play from there.
+		landing := clampLocal(Position(r, in.DurationMs, in.ServerNowMs+lead) + in.OffsetMs)
+		atEnd := hasEnd && landing == endLimit
+		if !p.Paused && !atEnd {
+			out.Actions = append(out.Actions, Action{Do: "pause"})
+		}
+		setRate(rate)
+		seek(landing)
+		if p.Paused && atEnd {
+			out.Actions = append(out.Actions, Action{Do: "play"})
+		}
+		out.CatchingUp = !atEnd
+		out.CatchUps = in.CatchUps + 1
+		return out
+	}
+	// A catch-up has brought the player back only once it runs within the threshold.
+	if !far && !p.Paused {
+		out.CatchUps = 0
 	}
 	want := rate
 	if nudging {
@@ -252,9 +323,6 @@ func Reconcile(in ReconcileIn) ReconcileOut {
 		}
 	}
 	setRate(want)
-	if doSeek {
-		seek(clampLocal(target + seekLeadMs))
-	}
 	if p.Paused {
 		out.Actions = append(out.Actions, Action{Do: "play"})
 	}

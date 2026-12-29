@@ -305,10 +305,10 @@ func SentSizes(m object) (whole, extBytes int) {
 		}
 	}
 	keep(sent, m, "kind", "title", "year", "ids", "season", "episode", "durationMs", "ext")
-	for _, k := range []string{"series", "file"} {
+	for k, keys := range map[string][]string{"series": {"title", "year", "ids"}, "file": {"sizeBytes", "oshash", "name"}} {
 		if src, ok := m[k].(object); ok {
 			dst := object{}
-			keep(dst, src, "title", "year", "ids", "sizeBytes", "oshash", "name")
+			keep(dst, src, keys...)
 			sent[k] = dst
 		}
 	}
@@ -354,13 +354,16 @@ func snapshot(m object) bool {
 	ok := required(m, "rev", intAtLeast(1)) &&
 		required(m, "code", matches(codePattern)) &&
 		required(m, "epoch", intAtLeast(0)) &&
+		optional(m, "holdRev", intAtLeast(0)) &&
 		required(m, "phase", oneOf("idle", "paused", "waiting", "playing")) &&
 		required(m, "positionMs", positionMs) &&
 		required(m, "atMs", intAtLeast(0)) &&
 		required(m, "rate", rate) &&
 		required(m, "control", oneOf("host", "everyone")) &&
+		optional(m, "mediaControl", oneOf("host", "everyone")) &&
 		required(m, "locked", isBool) &&
 		required(m, "waitingOn", waitingOn) &&
+		optional(m, "autoplay", isBool) &&
 		required(m, "participants", participants)
 	if !ok {
 		return false
@@ -368,7 +371,7 @@ func snapshot(m object) bool {
 	if pos, _ := intOf(m["positionMs"]); m["phase"] == "idle" && pos != 0 {
 		return false
 	}
-	return m["phase"] == "waiting" || len(m["waitingOn"].([]any)) == 0
+	return m["phase"] == "waiting" || len(m["waitingOn"].([]any)) == 0 && m["autoplay"] != false
 }
 
 // rate: a number from minRate to maxRate (SPEC.md §13.1), fixed in v1.

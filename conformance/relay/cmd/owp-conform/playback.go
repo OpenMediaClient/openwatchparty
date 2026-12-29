@@ -532,6 +532,275 @@ func scStall(x *sc) error {
 	return a.expectNone(grace+300*time.Millisecond, "stall from a buffering status for another epoch", isPhase("waiting"))
 }
 
+// scHoldRev: holdRev increases on every new hold point (a seek in playing, a pause from playing, a paused seek that
+// moves the position, a stall wait) and not on a play from paused or a paused seek to the same position. A ready that
+// echoes an earlier holdRev doesn't count, one with the current value does, and one without holdRev counts for any
+// hold (§7.5, §12.3).
+func scHoldRev(x *sc) error {
+	cs, err := x.playing(3, 10, 7_200_000)
+	if err != nil {
+		return err
+	}
+	a, b := cs[0], cs[1] // A and B echo holdRev; the third, like a client that predates it, doesn't
+	hold, ok := a.lastRoom()["holdRev"].(float64)
+	if !ok {
+		return fmt.Errorf("snapshot without holdRev: %s", brief(a.lastRoom()))
+	}
+	// ack sends a status with holdRev h and returns once the relay handled it: a ready that changes nothing visible
+	// publishes no snapshot, so a ping after it marks that point.
+	ack := func(cl *Client, player string, h float64) error {
+		m := statusMsg(1, player, matched(), 10)
+		m["holdRev"] = h
+		id := fmt.Sprintf("ack-%d", time.Now().UnixNano())
+		if err := cl.sendBatch(m, Msg{"type": "ping", "id": id}); err != nil {
+			return err
+		}
+		_, err := cl.waitFor(reply, "pong", func(m Msg) bool { return isType("pong")(m) && str(m, "id") == id })
+		return err
+	}
+	acked := func(h float64) error {
+		for _, cl := range []*Client{a, b} {
+			if err := ack(cl, "ready", h); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	expectHold := func(what string, r Msg, h float64) error {
+		if num(r, "holdRev") != h {
+			return fmt.Errorf("%s: holdRev %v, want %v: %s", what, r["holdRev"], h, brief(r))
+		}
+		return nil
+	}
+	isAction := func(kind string) func(Msg) bool {
+		return isRoom(func(m Msg) bool { k, _ := actionOf(m); return k == kind })
+	}
+	if err := acked(hold); err != nil {
+		return err
+	}
+
+	// A seek in playing: A and B acknowledged the old hold only, so both hold the room; C counts as ready.
+	_ = a.send(Msg{"type": "seek", "positionMs": 30000})
+	r, err := a.waitFor(reply, "seek", isAction("seek"))
+	if err != nil {
+		return err
+	}
+	hold++
+	if err := expectHold("seek in playing", r, hold); err != nil {
+		return err
+	}
+	if str(r, "phase") != "waiting" || !equalStrings(strList(r, "waitingOn"), []string{a.PeerID, b.PeerID}) {
+		return fmt.Errorf("seek in playing with readies for the old hold: %s; want waiting on A and B", brief(r))
+	}
+	if err := ack(b, "ready", hold-1); err != nil {
+		return err
+	}
+	if err := ack(a, "ready", hold); err != nil {
+		return err
+	}
+	if r = a.lastRoom(); !waitingOnIs(b.PeerID)(r) {
+		return fmt.Errorf("after A's ready for the new hold and B's for the old one: %s; want waiting on B", brief(r))
+	}
+	_ = ack(b, "ready", hold)
+	if r, err = a.waitFor(reply, "released", isPhase("playing")); err != nil {
+		return err
+	}
+	if err := expectHold("release", r, hold); err != nil {
+		return err
+	}
+
+	// A pause from playing is a new hold; a play from paused isn't, and releases at once on fresh readies.
+	_ = a.send(Msg{"type": "pause"})
+	if r, err = a.waitFor(reply, "paused", isPhase("paused")); err != nil {
+		return err
+	}
+	hold++
+	if err := expectHold("pause from playing", r, hold); err != nil {
+		return err
+	}
+	if err := acked(hold); err != nil {
+		return err
+	}
+	if r, err = playNow(a, a); err != nil {
+		return err
+	}
+	if err := expectHold("play from paused", r, hold); err != nil {
+		return err
+	}
+
+	// A paused seek that moves the position is a new hold; one to the same position isn't.
+	_ = a.send(Msg{"type": "pause"})
+	if _, err = a.waitFor(reply, "paused", isPhase("paused")); err != nil {
+		return err
+	}
+	hold++
+	for _, s := range []struct {
+		hold float64
+		what string
+	}{{hold + 1, "paused seek to a new position"}, {hold + 1, "paused seek to the same position"}} {
+		_ = a.send(Msg{"type": "seek", "positionMs": 40000})
+		if r, err = a.waitFor(reply, s.what, isAction("seek")); err != nil {
+			return err
+		}
+		if err := expectHold(s.what, r, s.hold); err != nil {
+			return err
+		}
+	}
+	hold++
+
+	// A stall wait is a new hold.
+	if err := acked(hold); err != nil {
+		return err
+	}
+	if _, err = playNow(a, a); err != nil {
+		return err
+	}
+	_ = ack(b, "buffering", hold)
+	if r, err = a.waitFor(x.polD("stallGraceMs")+reply, "stall", isAction("stall")); err != nil {
+		return err
+	}
+	hold++
+	if err := expectHold("stall wait", r, hold); err != nil {
+		return err
+	}
+	if !equalStrings(strList(r, "waitingOn"), []string{a.PeerID, b.PeerID}) {
+		return fmt.Errorf("stall wait: %s; want waiting on A and B, not the third", brief(r))
+	}
+	return nil
+}
+
+// scAutoplay: after setMedia with autoplay false the release pauses at the position with no action and keeps holdRev,
+// so a play releases at once; a seek during the wait keeps autoplay false; a play during it makes the room play on
+// release; the barrier timeout excludes and pauses; pause and clearMedia set autoplay true (§7.6, §7.10, §12.1,
+// §12.4, §12.6, §12.7).
+func scAutoplay(x *sc) error {
+	cs, err := x.roomOf(2)
+	if err != nil {
+		return err
+	}
+	a, b := cs[0], cs[1]
+	if r := b.lastRoom(); r["autoplay"] != true {
+		return fmt.Errorf("joined.room: %s, autoplay %v; want true", brief(r), r["autoplay"])
+	}
+	for _, c := range cs {
+		if err := status(c, 0, "loading", nil, 10); err != nil {
+			return err
+		}
+	}
+	if err := waitPlayers(cs, "loading"); err != nil {
+		return err
+	}
+	epoch := 0
+	// startPaused sends setMedia with autoplay false and returns the room that carries the media.
+	startPaused := func(pos int) (Msg, error) {
+		epoch++
+		_ = a.send(Msg{"type": "setMedia", "media": sampleMedia(7_200_000), "positionMs": pos, "autoplay": false})
+		r, err := a.waitFor(reply, "room with media", hasMedia)
+		if err != nil {
+			return nil, err
+		}
+		if str(r, "phase") != "waiting" || r["autoplay"] != false || num(r, "positionMs") != float64(pos) {
+			return nil, fmt.Errorf("setMedia with autoplay false: %s, autoplay %v; want waiting at %d, autoplay false",
+				brief(r), r["autoplay"], pos)
+		}
+		return r, nil
+	}
+	ready := func(cl ...*Client) {
+		for _, c := range cl {
+			_ = status(c, epoch, "ready", matched(), 10)
+		}
+	}
+	left := func(what string, timeout time.Duration) (Msg, error) {
+		return a.waitFor(timeout, what, isRoom(func(m Msg) bool { return str(m, "phase") != "waiting" }))
+	}
+
+	// A seek during the wait keeps autoplay false; the release pauses with no action and keeps holdRev.
+	if _, err := startPaused(5000); err != nil {
+		return err
+	}
+	_ = a.send(Msg{"type": "seek", "positionMs": 9000})
+	r, err := a.waitFor(reply, "seek", isRoom(func(m Msg) bool { k, _ := actionOf(m); return k == "seek" }))
+	if err != nil {
+		return err
+	}
+	if str(r, "phase") != "waiting" || r["autoplay"] != false {
+		return fmt.Errorf("seek during the wait: %s, autoplay %v; want waiting, autoplay false", brief(r), r["autoplay"])
+	}
+	hold, at := num(r, "holdRev"), num(r, "atMs")
+	ready(a, b)
+	if r, err = left("release", reply); err != nil {
+		return err
+	}
+	if k, _ := actionOf(r); str(r, "phase") != "paused" || num(r, "positionMs") != 9000 || k != "" ||
+		r["autoplay"] != true || num(r, "holdRev") != hold || num(r, "atMs") != at {
+		return fmt.Errorf("release with autoplay false: %s, autoplay %v, holdRev %v; want paused at 9000, no action, "+
+			"autoplay true, holdRev %v, atMs %v", brief(r), r["autoplay"], r["holdRev"], hold, at)
+	}
+	if _, err := playNow(a, a); err != nil {
+		return err
+	}
+
+	// A play during the wait sets the action and autoplay true; the room plays on release.
+	if _, err := startPaused(0); err != nil {
+		return err
+	}
+	_ = a.send(Msg{"type": "play"})
+	if r, err = a.waitFor(reply, "room after play", isType("room")); err != nil {
+		return err
+	}
+	if k, by := actionOf(r); str(r, "phase") != "waiting" || r["autoplay"] != true || k != "play" || by != a.PeerID {
+		return fmt.Errorf("play during the wait: %s, autoplay %v; want waiting, autoplay true, play by A", brief(r),
+			r["autoplay"])
+	}
+	ready(a, b)
+	if r, err = left("release", reply); err != nil {
+		return err
+	}
+	if k, _ := actionOf(r); str(r, "phase") != "playing" || k != "" {
+		return fmt.Errorf("release after a play during the wait: %s; want playing, no action", brief(r))
+	}
+
+	// The barrier timeout excludes B and pauses.
+	if _, err := startPaused(0); err != nil {
+		return err
+	}
+	ready(a)
+	mw := x.polD("mediaWaitMs")
+	if r, err = left("release by the media timeout", mw+3*time.Second); err != nil {
+		return err
+	}
+	if k, _ := actionOf(r); str(r, "phase") != "paused" || k != "" || r["autoplay"] != true {
+		return fmt.Errorf("barrier timeout with autoplay false: %s, autoplay %v; want paused, no action, autoplay true",
+			brief(r), r["autoplay"])
+	}
+	if _, err := playNow(a, a); err != nil { // B excluded
+		return err
+	}
+
+	// Pause and clearMedia set autoplay true.
+	if _, err := startPaused(0); err != nil {
+		return err
+	}
+	_ = a.send(Msg{"type": "pause"})
+	if r, err = a.waitFor(reply, "paused", isPhase("paused")); err != nil {
+		return err
+	}
+	if r["autoplay"] != true {
+		return fmt.Errorf("pause during the wait: %s, autoplay %v; want true", brief(r), r["autoplay"])
+	}
+	if _, err := startPaused(0); err != nil {
+		return err
+	}
+	_ = a.send(Msg{"type": "clearMedia"})
+	if r, err = a.waitFor(reply, "idle", isPhase("idle")); err != nil {
+		return err
+	}
+	if r["autoplay"] != true {
+		return fmt.Errorf("clearMedia during the wait: %s, autoplay %v; want true", brief(r), r["autoplay"])
+	}
+	return nil
+}
+
 // scSeekCoalesce: a seek within seekCoalesceMs of the last applied one is held, replaced by later ones, and applied
 // seekCoalesceMs after the last, under the rules of the phase at that moment; setMedia drops a held seek (§12.8).
 func scSeekCoalesce(x *sc) error {

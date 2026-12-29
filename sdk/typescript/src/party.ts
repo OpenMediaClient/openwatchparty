@@ -13,7 +13,7 @@ import {
   type Action,
   type Joined,
 } from "./messages.ts";
-import { holdPoint, reconcile, seekThreshold } from "./reconcile.ts";
+import { farFromRoom, holdPoint, reconcile, seekThreshold } from "./reconcile.ts";
 import type { Relays } from "./relays.ts";
 import { CONNECT_TIMEOUT_MS, later, type Connect, type Env, type TimerHandle } from "./runtime.ts";
 import { checkClient, checkText } from "./text.ts";
@@ -59,6 +59,7 @@ export interface WatchPartyOptions<T> {
 
 interface StatusValues {
   epoch: number;
+  holdRev: number | null;
   player: PlayerState;
   match: Match | null;
   offsetMs: number;
@@ -103,6 +104,9 @@ interface Session {
 
 type Outcome<V> = { ok: true; value: V } | { ok: false; error: unknown } | "missed";
 
+/** A `setMedia` call: the descriptor, the app's ref for its file, the start position and whether it plays once loaded. */
+type OwnMedia<T> = { media: Media; ref: T; positionMs: number; autoplay: boolean };
+
 const RESOLVE_TIMEOUT_MS = 30_000;
 const HEARTBEAT_MS = 15_000;
 const STATUS_SPACING_MS = 250;
@@ -133,6 +137,9 @@ export class WatchParty<T = unknown> {
   readonly #random: () => number;
   readonly #stateListeners = new Set<(state: PartyState<T>) => void>();
   readonly #eventListeners = new Set<(event: PartyEvent) => void>();
+  // Listener calls not yet made, in order, and whether #deliver is making them.
+  readonly #notices: (() => void)[] = [];
+  #delivering = false;
   #state: PartyState<T>;
   #closed = false;
 
@@ -149,10 +156,17 @@ export class WatchParty<T = unknown> {
   #room: Room | null = null;
   #media: Media | null = null;
   #epoch = 0;
-  /** The descriptor, ref and start position of this party's last `setMedia`. */
-  #own: { media: Media; ref: T; positionMs: number } | null = null;
+  /** The hold revision of the last snapshot processed, null when it had none (SDK.md §8). */
+  #holdRev: number | null = null;
+  /** The descriptor, ref and start position of the last `setMedia` this party sent. */
+  #own: OwnMedia<T> | null = null;
   #isOwnMedia = false;
+  /** `#own` is in flight: sent and not yet answered (SDK.md §10.2). */
   #pendingSetMedia = false;
+  /** The latest `setMedia` called while one was in flight, sent once that is answered (SDK.md §10.2). */
+  #waitingSetMedia: OwnMedia<T> | null = null;
+  /** A `clearMedia` followed the setMedia in flight, so a resume doesn't send it again (SDK.md §14). */
+  #setMediaCleared = false;
   #reconnect: Reconnect | null = null;
 
   // Matching.
@@ -170,18 +184,30 @@ export class WatchParty<T = unknown> {
   #adapterRef: T | undefined = undefined;
   #away = false;
   #bound = false;
+  /** Counts the bindings, so a command's late outcome can tell whether the binding it ran under still holds. */
+  #binding = 0;
   /** The bound player refused to start (SDK.md §10.2). */
   #blocked = false;
-  #appliedRate = 1;
+  /** The rate last set successfully on the bound adapter, or null when unknown (SDK.md §10.2). */
+  #appliedRate: number | null = null;
   #nudging = false;
+  /** The last setRate started on the attached adapter was a nudge, so its release restores the rate (SDK.md §11.2). */
+  #nudged = false;
   #lastSeekAt: number | null = null;
+  /** How long the last SDK seek on this adapter took (SDK.md §11.1). */
+  #seekTookMs: number | null = null;
+  /** How long the last SDK play on this adapter took (SDK.md §11.1). */
+  #playTookMs: number | null = null;
+  #catchingUp = false;
+  #catchUps = 0;
   /** Every adapter with commands queued or running, released ones included. */
   readonly #lanes = new Map<PlayerAdapter, Lane>();
   /** Settles once no released adapter has a command left. */
   #releasedIdle: PromiseWithResolvers<void> | null = null;
   /** A step was requested while the attached adapter's lane was busy. */
   #stepWanted = false;
-  #hold: { re: string; timer: TimerHandle } | null = null;
+  /** The command hold (SDK.md §12): the command's type, and which accepted snapshot answers it. */
+  #hold: { re: string; answers: (room: Room) => boolean; timer: TimerHandle; played: boolean } | null = null;
   #playTimer: TimerHandle | undefined;
   #tickTimer: TimerHandle | undefined;
   #player: PlayerState = "idle";
@@ -356,12 +382,13 @@ export class WatchParty<T = unknown> {
   /**
    * Attaches the app's player, together with `ref`, the `ref` of the file the player has open.
    *
-   * `ref` is normally `state.choice.ref`. As host, it is the `ref` passed to `setMedia`. Call `attachPlayer` once per
+   * `ref` is normally `state.choice.ref`. After `setMedia`, it is the `ref` passed to it. Call `attachPlayer` once per
    * file the player opens.
    *
    * The SDK follows the room with this player only while `state.choice.ref === ref` and the current media matched
    * (SDK.md §10.2). A player still holding an earlier choice's file is therefore never commanded. Attaching the same
-   * player again replaces its ref and keeps its commands.
+   * player again with the same ref keeps its queued commands. With another ref it drops those that haven't started,
+   * since they were for the old file.
    *
    * It works outside a room too. A player attached while idle or after `ended` is followed in the next session. The
    * party's end releases the player, so after `ended`, attach a player that still has its file open again.
@@ -370,6 +397,12 @@ export class WatchParty<T = unknown> {
     this.#usable();
     if (player !== this.#adapter) {
       this.#releaseAdapter();
+      this.#lastSeekAt = null;
+      this.#seekTookMs = null;
+      this.#playTookMs = null;
+    } else if (ref !== this.#adapterRef) {
+      // The player holds another file now: what was queued for the old one never runs on it (SDK.md §10.2).
+      this.#dropQueued(player);
       this.#lastSeekAt = null;
     }
     this.#adapter = player;
@@ -514,6 +547,8 @@ export class WatchParty<T = unknown> {
     this.#member();
     this.#needMedia();
     this.#needControl();
+    // The relay handles the held command before this play, so the play's answer ends the hold too (SDK.md §12).
+    if (this.#hold !== null) this.#hold.played = true;
     this.#link!.send({ type: "play" });
   }
 
@@ -533,7 +568,7 @@ export class WatchParty<T = unknown> {
       this.#enqueue(adapter, (a) => a.pause());
     }
     this.#link!.send(msg);
-    this.#holdFor("pause");
+    this.#holdFor("pause", () => true);
   }
 
   /**
@@ -553,11 +588,14 @@ export class WatchParty<T = unknown> {
     const adapter = this.#adapter;
     const seeks = adapter !== null && this.#bound;
     if (seeks) {
-      this.#lastSeekAt = this.#env.nowMs();
-      this.#enqueue(adapter, (a) => a.seek(positionMs), "seek");
+      this.#endCatchUp();
+      this.#seek(adapter, positionMs);
     }
-    this.#link!.send({ type: "seek", positionMs: Math.max(0, local) });
-    this.#holdFor("seek");
+    const sent = Math.max(0, local);
+    this.#link!.send({ type: "seek", positionMs: sent });
+    // The relay seeks to min(positionMs, durationMs) (SPEC.md §7.8).
+    const target = Math.min(sent, this.#media!.durationMs);
+    this.#holdFor("seek", (room) => room.positionMs === target);
     // The queued local seek is an SDK seek: the player is loading until it has run (SDK.md §10.2 rule 5, §12).
     if (seeks) this.#changed();
   }
@@ -569,12 +607,9 @@ export class WatchParty<T = unknown> {
     this.#needControl();
     if (!(rate >= 0.5 && rate <= 2)) throw new PartyError("invalid_message", "rate must be between 0.5 and 2.0");
     const adapter = this.#adapter;
-    if (adapter !== null && this.#bound && typeof adapter.setRate === "function") {
-      this.#appliedRate = rate;
-      this.#enqueue(adapter, (a) => a.setRate?.(rate));
-    }
+    if (adapter !== null && this.#bound && typeof adapter.setRate === "function") this.#applyRate(adapter, rate);
     this.#link!.send({ type: "rate", rate });
-    this.#holdFor("rate");
+    this.#holdFor("rate", (room) => room.rate === rate);
   }
 
   /**
@@ -589,37 +624,52 @@ export class WatchParty<T = unknown> {
       throw new PartyError("invalid_message", `offsetMs must be an integer from −${MAX_OFFSET_MS} to ${MAX_OFFSET_MS}`);
     }
     this.#offsetMs = offsetMs;
+    this.#endCatchUp();
     this.#changed();
     this.#step();
   }
 
   /**
-   * As host, shares the media this party plays, starting at `positionMs` of its own file.
+   * As a media setter (`canSetMedia`: the host, or anyone while `mediaControl` is `everyone`), shares the media this
+   * party plays, starting at `positionMs` of its own file.
    *
    * `ref` is the app's value that reopens that file. While the room plays this descriptor, `state.choice` is a
    * candidate with id `""` and this `ref`. A player attached with this `ref` follows the room once the media arrives.
    * After handing host over and leaving the player, the user opens the file again like any guest.
    *
-   * The SDK sends its own copy of `media`, and keeps it.
+   * The SDK sends its own copy of `media`, and keeps it. One `setMedia` is in flight at a time: a call before the
+   * relay answered the last one waits, and the latest such call goes out once it is answered (SDK.md §10.2).
+   *
+   * With `autoplay` false, the room loads the media and then pauses at `positionMs` instead of playing.
    */
-  setMedia(media: Media, ref: T, positionMs = 0): void {
+  setMedia(media: Media, ref: T, positionMs = 0, autoplay = true): void {
     this.#member();
-    this.#needHost();
+    this.#needMediaSetter();
     const own = sendableMedia(media);
     if (!Number.isSafeInteger(positionMs) || positionMs < 0) {
       throw new PartyError("invalid_message", "positionMs must be an integer ≥ 0");
     }
-    this.#own = { media: own, ref, positionMs };
-    this.#pendingSetMedia = true;
+    if (typeof autoplay !== "boolean") throw new PartyError("invalid_message", "autoplay must be a boolean");
+    // One setMedia is in flight at a time: a further call waits for its answer (SDK.md §10.2).
+    if (this.#pendingSetMedia) {
+      this.#waitingSetMedia = { media: own, ref, positionMs, autoplay };
+      return;
+    }
+    this.#sendSetMedia({ media: own, ref, positionMs, autoplay });
     this.#rebind();
-    this.#link!.send({ type: "setMedia", media: own, positionMs });
     this.#changed();
   }
 
-  /** As host, stops the media. */
+  /**
+   * As a media setter (`canSetMedia`), stops the media. A `setMedia` waiting for the one in flight is dropped (SDK.md
+   * §10.2).
+   */
   clearMedia(): void {
     this.#member();
-    this.#needHost();
+    this.#needMediaSetter();
+    this.#waitingSetMedia = null;
+    // A resume then doesn't send the one in flight again (SDK.md §14).
+    if (this.#pendingSetMedia) this.#setMediaCleared = true;
     this.#link!.send({ type: "clearMedia" });
   }
 
@@ -629,6 +679,14 @@ export class WatchParty<T = unknown> {
     this.#needHost();
     if (mode !== "host" && mode !== "everyone") throw new PartyError("invalid_message", "mode must be host or everyone");
     this.#link!.send({ type: "setControl", mode });
+  }
+
+  /** As host, sets who may set and clear the media. */
+  setMediaControl(mode: Control): void {
+    this.#member();
+    this.#needHost();
+    if (mode !== "host" && mode !== "everyone") throw new PartyError("invalid_message", "mode must be host or everyone");
+    this.#link!.send({ type: "setMediaControl", mode });
   }
 
   /** As host, makes another participant the host. */
@@ -695,11 +753,14 @@ export class WatchParty<T = unknown> {
     }
     this.#reset();
     this.#endReason = null;
-    this.#attempt = new AbortController();
+    const attempt = new AbortController();
+    this.#attempt = attempt;
     this.#attemptLinks = [];
     this.#connection = "connecting";
     this.#publish();
-    return this.#attempt.signal;
+    // A listener may have cancelled the attempt already.
+    if (attempt.signal.aborted) throw CANCELLED;
+    return attempt.signal;
   }
 
   #failAttempt(signal: AbortSignal): void {
@@ -828,8 +889,13 @@ export class WatchParty<T = unknown> {
         if (error !== null) settle(error);
       }
     };
-    if (!link.send(msg)) settle(new PartyError("unreachable", `the connection to ${link.url} is closed`));
-    else if (signal.aborted) cancel();
+    if (!link.send(msg)) {
+      settle(new PartyError("unreachable", `the connection to ${link.url} is closed`));
+      return promise;
+    }
+    // A member follows the room only with relay time: the link of create or join needs a sample in time (SDK.md §7.1).
+    if (re !== "resume") link.requireSample(CONNECT_TIMEOUT_MS);
+    if (signal.aborted) cancel();
     else signal.addEventListener("abort", cancel, { once: true });
     return promise;
   }
@@ -848,22 +914,32 @@ export class WatchParty<T = unknown> {
     this.#peerId = joined.peerId;
     const before = this.#room;
     this.#room = joined.room;
-    let resend: Record<string, unknown> | null = null;
-    if (!resumed || joined.room.epoch !== this.#epoch) {
+    this.#holdRev = joined.holdRev;
+    // The setMedia that goes out right after the status (SDK.md §10.2, §14).
+    let send: OwnMedia<T> | null = null;
+    // A relay restored from an older state can reuse the epoch number for other media, null included (SDK.md §14).
+    const had = this.#media;
+    const sameMedia = joined.media === null || had === null ? joined.media === had : mediaEquals(joined.media, had);
+    const newEpoch = !resumed || joined.room.epoch !== this.#epoch || !sameMedia;
+    const own = this.#pendingSetMedia ? this.#own : null;
+    if (own !== null) {
+      // A new epoch with the descriptor in flight answers it; otherwise it never reached the room, or a clear followed
+      // it. After a clear it isn't sent again, and a waiting one, made after the clear, goes out in its place.
+      // Otherwise a media setter sends it again after the status, and a waiting one keeps waiting. Others drop both
+      // (SDK.md §14).
+      const setter = isMediaSetter(joined.room, joined.peerId);
+      const answered = newEpoch && joined.media !== null && mediaEquals(joined.media, own.media);
+      if (answered || this.#setMediaCleared) send = this.#takeWaitingSetMedia();
+      else if (setter) send = own;
+      else this.#waitingSetMedia = null;
+      this.#pendingSetMedia = send !== null;
+    }
+    if (newEpoch) {
       this.#epoch = joined.room.epoch;
       this.#media = joined.media;
-      this.#pendingSetMedia = false;
       this.#newEpoch();
-    } else if (this.#pendingSetMedia && this.#own !== null) {
-      // The setMedia sent before the drop never reached the room (SDK.md §14): the host sends it again after the
-      // status, still pending; anyone else drops it.
-      const host = joined.room.participants.some((p) => p.peerId === joined.peerId && p.host);
-      if (host) {
-        resend = { type: "setMedia", media: this.#own.media, positionMs: this.#own.positionMs };
-      } else {
-        this.#pendingSetMedia = false;
-        this.#rebind();
-      }
+    } else {
+      this.#rebind();
     }
     this.#connection = "connected";
     this.#sent = null;
@@ -873,7 +949,7 @@ export class WatchParty<T = unknown> {
     this.#publish();
     if (resumed && before !== null) for (const e of participantEvents(before, joined.room)) this.#emit(e);
     this.#sendStatus();
-    if (resend !== null) link.send(resend);
+    if (send !== null) this.#sendSetMedia(send);
     this.#relays.connected();
     for (const m of buffered) this.#receive(link, m);
     this.#step();
@@ -895,7 +971,7 @@ export class WatchParty<T = unknown> {
             return;
           }
         }
-        this.#acceptRoom(parsed.room, parsed.action, media);
+        this.#acceptRoom(parsed.room, parsed.holdRev, parsed.action, media);
         return;
       }
       case "error": {
@@ -904,25 +980,40 @@ export class WatchParty<T = unknown> {
         return;
       }
       case "closed": {
-        const reason = msg["reason"];
-        if (typeof reason !== "string" || reason === "") return;
-        this.#end(reason === "kicked" ? "kicked" : reason === "expired" ? "expired" : "ended", null);
+        const reason = closedReason(msg);
+        if (reason !== null) this.#end(reason, null);
         return;
       }
     }
   }
 
   /** An accepted snapshot; `media` is the new epoch's, undefined when the epoch stays. */
-  #acceptRoom(room: Room, action: Action | null, media: Media | null | undefined): void {
+  #acceptRoom(room: Room, holdRev: number | null, action: Action | null, media: Media | null | undefined): void {
     const before = this.#room!;
     this.#room = room;
+    this.#holdRev = holdRev;
     if (media !== undefined) {
       this.#epoch = room.epoch;
       this.#media = media;
-      this.#pendingSetMedia = false;
+      // Only an epoch of this party's own setMedia answers the one in flight: a clear's has null media, another
+      // host's their action. It is checked against the descriptor in flight before a waiting one goes out.
+      const answers = this.#pendingSetMedia && media !== null && action?.kind === "media" && action.by === this.#peerId;
+      const send = answers ? this.#takeWaitingSetMedia() : null;
+      if (answers) this.#pendingSetMedia = send !== null;
       this.#newEpoch();
+      if (send !== null) this.#sendSetMedia(send);
     }
-    if (action !== null) this.#releaseHold();
+    const hold = this.#hold;
+    // Only this party's own action of the held command's kind, with its value, answers it, or its own play sent after
+    // the held command (SDK.md §12).
+    if (
+      action !== null &&
+      hold !== null &&
+      action.by === this.#peerId &&
+      ((action.kind === hold.re && hold.answers(room)) || (action.kind === "play" && hold.played))
+    ) {
+      this.#releaseHold();
+    }
     this.#refreshPlayer();
     this.#publish();
     for (const e of participantEvents(before, room)) this.#emit(e);
@@ -933,10 +1024,15 @@ export class WatchParty<T = unknown> {
 
   #relayError(error: PartyError): void {
     const re = error.re;
-    if (this.#hold !== null && re === this.#hold.re) this.#releaseHold();
+    if (this.#hold !== null && (re === this.#hold.re || (re === "play" && this.#hold.played))) this.#releaseHold();
     if (re === "setMedia" && this.#pendingSetMedia) {
-      this.#pendingSetMedia = false;
-      this.#rebind();
+      const send = this.#takeWaitingSetMedia();
+      if (send !== null) {
+        this.#sendSetMedia(send);
+      } else {
+        this.#pendingSetMedia = false;
+        this.#rebind();
+      }
     }
     this.#changed();
     this.#emit({ type: "error", error });
@@ -992,6 +1088,10 @@ export class WatchParty<T = unknown> {
       if (!lingering.has(link)) link.close(1000);
       if (this.#reconnect !== rc) return;
       rc.link = null;
+      if (e instanceof Ending) {
+        this.#end(e.reason, null);
+        return;
+      }
       if (e instanceof PartyError && (e.code === "resume_failed" || e.code === "client_blocked")) {
         this.#end("lost", e);
         return;
@@ -1004,7 +1104,7 @@ export class WatchParty<T = unknown> {
   /**
    * Sends `resume` on an open link and waits for `joined` plus a first clock sample, both within the connect timeout of
    * sending (SDK.md §14). Once `joined` has arrived the link is this call's to close: a cancel answers it with `leave`,
-   * any other failure closes it and leaves the participant resumable.
+   * an `Ending` ends the party, and any other failure closes it and leaves the participant resumable.
    */
   async #resumeAt(link: Link, session: Session, signal: AbortSignal): Promise<Answer> {
     const { code, peerId, token } = session;
@@ -1012,7 +1112,7 @@ export class WatchParty<T = unknown> {
     const answer = await this.#hello(link, { type: "resume", code, peerId, token }, signal);
     lingering.add(link);
     try {
-      await firstSample(link, signal, sentAt + CONNECT_TIMEOUT_MS - this.#env.nowMs());
+      await firstSample(link, answer.buffered, signal, sentAt + CONNECT_TIMEOUT_MS - this.#env.nowMs());
     } catch (e) {
       // A resume answered after the party ended or the attempt was cancelled leaves at once (SDK.md §7.2).
       if (e === CANCELLED) link.send({ type: "leave" });
@@ -1022,6 +1122,27 @@ export class WatchParty<T = unknown> {
       lingering.delete(link);
     }
     return answer;
+  }
+
+  /** Sends `call` as the setMedia in flight, which is own media from now on (SDK.md §9.1, §10.2). */
+  #sendSetMedia(call: OwnMedia<T>): void {
+    this.#own = call;
+    this.#pendingSetMedia = true;
+    this.#setMediaCleared = false;
+    const msg: Record<string, unknown> = { type: "setMedia", media: call.media, positionMs: call.positionMs };
+    // Only false goes out, so a call without the option sends the same bytes as before.
+    if (!call.autoplay) msg["autoplay"] = false;
+    this.#link!.send(msg);
+  }
+
+  /**
+   * Once the setMedia in flight is answered, takes the waiting one to send, or drops it when the snapshot doesn't
+   * make this party a media setter (SDK.md §10.2).
+   */
+  #takeWaitingSetMedia(): OwnMedia<T> | null {
+    const waiting = this.#waitingSetMedia;
+    this.#waitingSetMedia = null;
+    return waiting !== null && isMediaSetter(this.#room, this.#peerId) ? waiting : null;
   }
 
   /** Ends the party (SDK.md §7.4). */
@@ -1064,9 +1185,12 @@ export class WatchParty<T = unknown> {
     this.#room = null;
     this.#media = null;
     this.#epoch = 0;
+    this.#holdRev = null;
     this.#own = null;
     this.#isOwnMedia = false;
     this.#pendingSetMedia = false;
+    this.#waitingSetMedia = null;
+    this.#setMediaCleared = false;
     this.#match = null;
     this.#choice = null;
     this.#mismatch = null;
@@ -1076,7 +1200,10 @@ export class WatchParty<T = unknown> {
     this.#bound = false;
     this.#blocked = false;
     this.#nudging = false;
+    this.#endCatchUp();
     this.#lastSeekAt = null;
+    this.#seekTookMs = null;
+    this.#playTookMs = null;
     this.#player = "idle";
   }
 
@@ -1237,17 +1364,61 @@ export class WatchParty<T = unknown> {
   #bind(): void {
     const adapter = this.#adapter!;
     this.#bound = true;
+    this.#binding++;
     this.#nudging = false;
+    this.#endCatchUp();
+    this.#appliedRate = null;
     const rate = this.#room?.rate ?? 1;
-    this.#appliedRate = rate;
-    if (typeof adapter.setRate === "function") this.#enqueue(adapter, (a) => a.setRate?.(rate));
+    if (typeof adapter.setRate === "function") this.#applyRate(adapter, rate);
+  }
+
+  /**
+   * Queues a setRate on the bound adapter. While its binding holds, the rate becomes the applied rate when the call
+   * returns, and the applied rate is unknown when it throws (SDK.md §10.2). Whether it is a nudge counts once it starts
+   * (SDK.md §11.2).
+   */
+  #applyRate(adapter: PlayerAdapter, rate: number, nudge = false): void {
+    const binding = this.#binding;
+    this.#enqueue(adapter, async (a) => {
+      if (a === this.#adapter) this.#nudged = nudge;
+      try {
+        await a.setRate?.(rate);
+      } catch (e) {
+        if (binding === this.#binding) this.#appliedRate = null;
+        throw e;
+      }
+      if (binding === this.#binding) this.#appliedRate = rate;
+    });
   }
 
   #unbind(): void {
     this.#bound = false;
     this.#blocked = false;
     this.#nudging = false;
+    this.#endCatchUp();
     clearTimeout(this.#playTimer);
+  }
+
+  #endCatchUp(): void {
+    this.#catchingUp = false;
+    this.#catchUps = 0;
+  }
+
+  /**
+   * Queues an SDK seek and times it (SDK.md §11.1): a seek that returns while no later SDK seek was issued, on the
+   * attached adapter, sets the seek duration.
+   */
+  #seek(adapter: PlayerAdapter, positionMs: number): void {
+    const at = this.#env.nowMs();
+    this.#lastSeekAt = at;
+    this.#enqueue(
+      adapter,
+      async (a) => {
+        await a.seek(positionMs);
+        if (a === this.#adapter && this.#lastSeekAt === at) this.#seekTookMs = this.#env.nowMs() - at;
+      },
+      "seek",
+    );
   }
 
   #unbindAndPause(): void {
@@ -1262,17 +1433,23 @@ export class WatchParty<T = unknown> {
   #releaseAdapter(): void {
     const adapter = this.#adapter;
     if (adapter === null) return;
-    const nudging = this.#nudging;
+    const nudged = this.#nudged;
+    this.#nudged = false;
     this.#unbind();
     this.#adapter = null;
     this.#adapterRef = undefined;
     this.#stepWanted = false;
-    const lane = this.#lanes.get(adapter);
-    if (lane !== undefined) lane.jobs = lane.jobs.filter((j) => j.kind === "restore");
+    this.#dropQueued(adapter);
     const rate = this.#room?.rate;
-    if (nudging && rate !== undefined && typeof adapter.setRate === "function") {
+    if (nudged && rate !== undefined && typeof adapter.setRate === "function") {
       this.#enqueue(adapter, (a) => a.setRate?.(rate), "restore");
     }
+  }
+
+  /** Drops the adapter's commands that haven't started, except a restore (SDK.md §10.2, §11.2). */
+  #dropQueued(adapter: PlayerAdapter): void {
+    const lane = this.#lanes.get(adapter);
+    if (lane !== undefined) lane.jobs = lane.jobs.filter((j) => j.kind === "restore");
   }
 
   /** Resolves once no released adapter has a command running or queued; at once when none has. */
@@ -1307,8 +1484,10 @@ export class WatchParty<T = unknown> {
   // other. No step starts while the attached adapter's lane is busy.
   async #drain(adapter: PlayerAdapter, lane: Lane): Promise<void> {
     lane.busy = true;
+    let seeked = false;
     for (let job = lane.jobs.shift(); job !== undefined; job = lane.jobs.shift()) {
       lane.seeking = job.kind === "seek";
+      seeked ||= lane.seeking;
       try {
         await job.run(adapter);
       } catch {
@@ -1323,7 +1502,8 @@ export class WatchParty<T = unknown> {
       return;
     }
     if (this.#connection === "connected" || this.#connection === "reconnecting") this.#changed();
-    if (this.#stepWanted) {
+    // A finished seek steps at once, so a catch-up starts on time (SDK.md §11.1).
+    if (this.#stepWanted || seeked) {
       this.#stepWanted = false;
       this.#step();
     }
@@ -1349,6 +1529,9 @@ export class WatchParty<T = unknown> {
     }
     if (this.#hold !== null) return;
     const local = this.#env.nowMs();
+    const canSetRate = typeof adapter.setRate === "function";
+    // Without rate control the player's rate is unknown, so the step sets it once the adapter can (SDK.md §10.2).
+    if (!canSetRate) this.#appliedRate = null;
     const out = reconcile({
       room,
       durationMs: media.durationMs,
@@ -1359,30 +1542,37 @@ export class WatchParty<T = unknown> {
         paused: adapter.paused,
         buffering: adapter.buffering,
         durationMs: adapter.durationMs ?? null,
-        canSetRate: typeof adapter.setRate === "function",
+        canSetRate,
         rate: this.#appliedRate,
         seekAccuracyMs: seekAccuracyOf(adapter),
       },
       nudging: this.#nudging,
       sinceSeekMs: this.#lastSeekAt === null ? null : local - this.#lastSeekAt,
+      seekTookMs: this.#seekTookMs,
+      playTookMs: this.#playTookMs,
+      catchingUp: this.#catchingUp,
+      catchUps: this.#catchUps,
     });
     this.#nudging = out.nudging;
+    this.#catchingUp = out.catchingUp;
+    this.#catchUps = out.catchUps;
     for (const action of out.actions) {
       switch (action.do) {
         case "pause":
           this.#enqueue(adapter, (a) => a.pause());
           break;
         case "setRate":
-          this.#appliedRate = action.rate;
-          this.#enqueue(adapter, (a) => a.setRate?.(action.rate));
+          // A nudging step's setRate is the nudge rate (SDK.md §11.2).
+          this.#applyRate(adapter, action.rate, out.nudging);
           break;
         case "seek":
-          this.#lastSeekAt = local;
-          this.#enqueue(adapter, (a) => a.seek(action.positionMs), "seek");
+          this.#seek(adapter, action.positionMs);
           break;
-        case "play":
-          this.#enqueue(adapter, (a) => this.#play(a));
+        case "play": {
+          const binding = this.#binding;
+          this.#enqueue(adapter, (a) => this.#play(a, binding));
           break;
+        }
       }
     }
     // A start further away than the longest timer (SDK.md §2) gets that timer; the step it runs works out the rest.
@@ -1405,9 +1595,10 @@ export class WatchParty<T = unknown> {
     const { adapter, room, media } = { adapter: this.#adapter, room: this.#room, media: this.#media };
     if (media === null || this.#match?.state === "unavailable" || this.#away) return "idle";
     if (!this.#bound || adapter === null || room === null) return "loading";
-    // A seek the SDK issued is in flight from the moment it is queued.
+    // A seek the SDK issued is in flight from the moment it is queued, and a catch-up lasts until the player starts.
     const lane = this.#lanes.get(adapter);
     if (!adapter.firstFrameShown || lane?.seeking === true || lane?.jobs.some((j) => j.kind === "seek")) return "loading";
+    if (this.#catchingUp) return "loading";
     const now = this.#relayNow();
     // Without relay time the SDK can't tell where a playing room is.
     if (room.phase === "playing" && now === null) return "loading";
@@ -1416,6 +1607,14 @@ export class WatchParty<T = unknown> {
     if (hold !== null && Math.abs(Math.floor(adapter.positionMs) - hold.holdAtMs) > heldLimit) return "loading";
     if (this.#blocked) return "loading";
     if (adapter.buffering) return hold === null && now !== null && isRunning(room, now) ? "buffering" : "loading";
+    // Following the running room needs a seek first, whether or not the step has queued it yet.
+    const player = {
+      positionMs: Math.floor(adapter.positionMs),
+      durationMs: adapter.durationMs ?? null,
+      canSetRate: typeof adapter.setRate === "function",
+      seekAccuracyMs: seekAccuracyOf(adapter),
+    };
+    if (hold === null && now !== null && farFromRoom(room, media.durationMs, now, this.#offsetMs, player)) return "loading";
     return "ready";
   }
 
@@ -1426,15 +1625,18 @@ export class WatchParty<T = unknown> {
   }
 
   /**
-   * A step's play. A play that throws while the bound adapter then reads paused means the player refused to start,
-   * such as a browser that wants a user gesture: the player is blocked, reported as loading, and the app hears it once
-   * (SDK.md §10.2).
+   * A step's play under `binding`, timed from the call to its return (SDK.md §11.1): one that returns while that
+   * binding holds sets the play duration. A play that throws while that binding holds and the adapter then reads paused
+   * means the player refused to start, such as a browser that wants a user gesture: the player is blocked, reported as
+   * loading, and the app hears it once (SDK.md §10.2).
    */
-  async #play(adapter: PlayerAdapter): Promise<void> {
+  async #play(adapter: PlayerAdapter, binding: number): Promise<void> {
+    const at = this.#env.nowMs();
     try {
       await adapter.play();
+      if (this.#bound && binding === this.#binding) this.#playTookMs = this.#env.nowMs() - at;
     } catch (error) {
-      const refused = adapter === this.#adapter && this.#bound && adapter.paused && this.#room?.phase === "playing";
+      const refused = this.#bound && binding === this.#binding && adapter.paused && this.#room?.phase === "playing";
       if (!refused || this.#blocked) return;
       this.#blocked = true;
       this.#changed();
@@ -1453,7 +1655,13 @@ export class WatchParty<T = unknown> {
   // Status (SDK.md §10.3)
 
   #values(): StatusValues {
-    return { epoch: this.#epoch, player: this.#player, match: this.#match, offsetMs: this.#offsetMs };
+    return {
+      epoch: this.#epoch,
+      holdRev: this.#holdRev,
+      player: this.#player,
+      match: this.#match,
+      offsetMs: this.#offsetMs,
+    };
   }
 
   #queueStatus(force = false): void {
@@ -1461,10 +1669,10 @@ export class WatchParty<T = unknown> {
     if (force) this.#statusForce = true;
     const values = this.#values();
     if (!this.#statusForce && this.#sent !== null && !statusDiffers(values, this.#sent)) return;
-    // A status for a new epoch goes out at once: the relay waits on it after setMedia.
-    const newEpoch = this.#sent !== null && values.epoch !== this.#sent.epoch;
+    // A status for a new epoch or hold goes out at once: the relay waits on it.
+    const fresh = this.#sent !== null && (values.epoch !== this.#sent.epoch || values.holdRev !== this.#sent.holdRev);
     const wait = this.#sentAt + STATUS_SPACING_MS - this.#env.nowMs();
-    if (wait > 0 && !newEpoch) {
+    if (wait > 0 && !fresh) {
       this.#statusTimer ??= later(() => {
         this.#statusTimer = undefined;
         this.#queueStatus();
@@ -1481,9 +1689,11 @@ export class WatchParty<T = unknown> {
     this.#statusTimer = undefined;
     this.#statusForce = false;
     const values = this.#values();
-    const msg: Record<string, unknown> = { type: "status", ...values };
+    const { holdRev, ...fields } = values;
+    const msg: Record<string, unknown> = { type: "status", ...fields };
     const best = link.clock.best;
     if (best !== null) msg["rttMs"] = best.rttMs;
+    if (holdRev !== null) msg["holdRev"] = holdRev;
     link.send(msg);
     this.#sent = values;
     this.#sentAt = this.#env.nowMs();
@@ -1519,20 +1729,26 @@ export class WatchParty<T = unknown> {
     if (!this.#state.isHost) throw new PartyError("forbidden", "only the host may do this");
   }
 
+  #needMediaSetter(): void {
+    if (!this.#state.canSetMedia) throw new PartyError("forbidden", "only a media setter may do this");
+  }
+
   #needParticipant(peerId: string): void {
     if (!this.#room?.participants.some((p) => p.peerId === peerId)) {
       throw new PartyError("invalid_message", `no participant ${peerId}`);
     }
   }
 
-  #holdFor(re: string): void {
+  #holdFor(re: string, answers: (room: Room) => boolean): void {
     this.#releaseHold();
     this.#hold = {
       re,
+      answers,
       timer: setTimeout(() => {
         this.#hold = null;
         this.#step();
       }, HOLD_MS),
+      played: false,
     };
   }
 
@@ -1565,6 +1781,7 @@ export class WatchParty<T = unknown> {
       me,
       isHost,
       canControl: isHost || (me !== null && room?.control === "everyone"),
+      canSetMedia: isMediaSetter(room, this.#peerId),
     });
   }
 
@@ -1574,12 +1791,25 @@ export class WatchParty<T = unknown> {
     const changed = Object.entries(next).some(([k, v]) => prev[k] !== v);
     if (!changed) return;
     this.#state = next;
-    for (const listener of [...this.#stateListeners]) call(listener, next);
+    for (const listener of [...this.#stateListeners]) this.#notices.push(() => call(listener, next));
+    this.#deliver();
   }
 
   #emit(event: PartyEvent): void {
     Object.freeze(event);
-    for (const listener of [...this.#eventListeners]) call(listener, event);
+    for (const listener of [...this.#eventListeners]) this.#notices.push(() => call(listener, event));
+    this.#deliver();
+  }
+
+  /**
+   * Calls the queued listeners in order. A listener that makes the party publish or emit again doesn't interrupt the
+   * delivery in progress: the newer value reaches every listener after the current one has reached them all.
+   */
+  #deliver(): void {
+    if (this.#delivering) return;
+    this.#delivering = true;
+    for (let notice = this.#notices.shift(); notice !== undefined; notice = this.#notices.shift()) notice();
+    this.#delivering = false;
   }
 }
 
@@ -1599,6 +1829,12 @@ function matchOf(state: MatchState, deltaMs?: number): Match {
   return Object.freeze(deltaMs === undefined ? { state } : { state, deltaMs });
 }
 
+/** Whether `peerId` may set and clear the media in `room`: the host, or anyone while `mediaControl` is `everyone`. */
+function isMediaSetter(room: Room | null, peerId: string | null): boolean {
+  const me = room?.participants.find((p) => p.peerId === peerId);
+  return me !== undefined && (me.host || room!.mediaControl === "everyone");
+}
+
 /** The adapter's `seekAccuracyMs`: any value that isn't an integer ≥ 0 counts as 0 (SDK.md §16.4). */
 function seekAccuracyOf(adapter: PlayerAdapter): number {
   const a = adapter.seekAccuracyMs;
@@ -1609,7 +1845,9 @@ function statusDiffers(a: StatusValues, b: StatusValues): boolean {
   const sameMatch =
     a.match === b.match ||
     (a.match !== null && b.match !== null && a.match.state === b.match.state && a.match.deltaMs === b.match.deltaMs);
-  return a.epoch !== b.epoch || a.player !== b.player || a.offsetMs !== b.offsetMs || !sameMatch;
+  return (
+    a.epoch !== b.epoch || a.holdRev !== b.holdRev || a.player !== b.player || a.offsetMs !== b.offsetMs || !sameMatch
+  );
 }
 
 function actionEvent(action: Action, room: Room, myPeerId: string | null): PartyEvent {
@@ -1642,11 +1880,35 @@ function abortable<V>(p: Promise<V>, signal: AbortSignal): Promise<V> {
   return promise;
 }
 
-/** Waits until the link's clock has a sample (SDK.md §14); fails with `unreachable` after `timeoutMs`. */
-function firstSample(link: Link, signal: AbortSignal, timeoutMs: number): Promise<void> {
+/** A status 4000 or a `closed` on a resume attempt's link after its `joined`: the party ends with `reason` (SDK.md §14). */
+class Ending {
+  readonly reason: EndReason;
+  constructor(reason: EndReason) {
+    this.reason = reason;
+  }
+}
+
+/** The end reason of a valid `closed` (SDK.md §7.4, §8), or null for any other message. */
+function closedReason(msg: Record<string, unknown>): EndReason | null {
+  const reason = msg["type"] === "closed" ? msg["reason"] : undefined;
+  if (typeof reason !== "string" || reason === "") return null;
+  return reason === "kicked" ? "kicked" : reason === "expired" ? "expired" : "ended";
+}
+
+/**
+ * Waits until the link's clock has a sample (SDK.md §14); fails with `unreachable` after `timeoutMs`. The link that got
+ * `joined` is the participant's: a close with 4000 or a `closed` rejects with an `Ending` at once, and other messages
+ * wait in `buffered` for the switch.
+ */
+function firstSample(
+  link: Link,
+  buffered: Record<string, unknown>[],
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
   if (link.clock.best !== null) return Promise.resolve();
   const { promise, resolve, reject } = Promise.withResolvers<void>();
-  const finish = (error: PartyError | null) => {
+  const finish = (error: PartyError | Ending | null) => {
     clearTimeout(timer);
     signal.removeEventListener("abort", cancel);
     link.onPong = () => {};
@@ -1660,7 +1922,13 @@ function firstSample(link: Link, signal: AbortSignal, timeoutMs: number): Promis
   link.onPong = () => {
     if (link.clock.best !== null) finish(null);
   };
-  link.onClose = () => finish(new PartyError("unreachable", "the relay closed the connection"));
+  link.onMessage = (m) => {
+    const reason = closedReason(m);
+    if (reason === null) buffered.push(m);
+    else finish(new Ending(reason));
+  };
+  link.onClose = (code) =>
+    finish(code === 4000 ? new Ending("replaced") : new PartyError("unreachable", "the relay closed the connection"));
   return promise;
 }
 

@@ -25,7 +25,8 @@ const (
 	// burst of changes makes one write. The interval grows with the room
 	// count, since each write holds every room. While a room plays, writes
 	// also come every checkpointInterval, so its saved position moves on. Both
-	// stay below SPEC.md §14's 5 s with time left for the write.
+	// stay below SPEC.md §14's 5 s with time left for the write. A failed
+	// write is tried again after checkpointInterval.
 	minSaveInterval    = time.Second
 	maxSaveInterval    = 4 * time.Second
 	saveIntervalRoom   = time.Millisecond // per room held
@@ -55,6 +56,7 @@ type roomRecord struct {
 	PositionMs   int64               `json:"positionMs"` // P at the time of writing
 	Rate         float64             `json:"rate"`
 	Control      string              `json:"control"`
+	MediaControl string              `json:"mediaControl,omitempty"` // absent in records written before it existed: host
 	Locked       bool                `json:"locked"`
 	PeerSeq      int                 `json:"peerSeq"`
 	Participants []participantRecord `json:"participants"` // join order
@@ -129,10 +131,10 @@ func (st *store) run() {
 	}
 }
 
-// save writes every room the relay holds and reports whether one of them is
-// playing. Each room's lock is held only to copy its record; encoding and the
-// write run without any room lock.
-func (st *store) save() (playing bool) {
+// save writes every room the relay holds and reports whether another write is
+// due: one of them is playing, or this write failed. Each room's lock is held
+// only to copy its record; encoding and the write run without any room lock.
+func (st *store) save() (again bool) {
 	rooms := st.srv.roomList()
 	now := st.srv.now()
 	file := stateFile{Version: stateVersion, Rooms: make([]roomRecord, 0, len(rooms))}
@@ -140,14 +142,15 @@ func (st *store) save() (playing bool) {
 		r.mu.Lock()
 		if !r.closed {
 			file.Rooms = append(file.Rooms, r.record(now))
-			playing = playing || r.phase == phasePlaying
+			again = again || r.phase == phasePlaying
 		}
 		r.mu.Unlock()
 	}
 	if err := writeFileAtomic(st.path, encode(file)); err != nil {
 		st.logError("room state not saved", err)
+		return true
 	}
-	return playing
+	return again
 }
 
 func (st *store) logError(what string, err error) {
@@ -161,7 +164,7 @@ func (st *store) logError(what string, err error) {
 func (r *Room) record(now int64) roomRecord {
 	rec := roomRecord{
 		Code: r.code, CreatedAt: r.createdAt.UnixMilli(), Rev: r.rev, Epoch: r.epoch,
-		PositionMs: r.position(now), Rate: r.rate, Control: r.control, Locked: r.locked, PeerSeq: r.peerSeq,
+		PositionMs: r.position(now), Rate: r.rate, Control: r.control, MediaControl: r.mediaControl, Locked: r.locked, PeerSeq: r.peerSeq,
 		Participants: make([]participantRecord, len(r.participants)),
 	}
 	if r.media != nil {
@@ -226,6 +229,10 @@ func (s *Server) restore() {
 	}
 	now, wall := s.now(), time.Now()
 	invalid, expired := 0, 0
+	// A restored room's timers can fire during the loop. Holding s.mu makes an
+	// expiry's removeRoom wait until every room is in the map.
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for i := range file.Rooms {
 		r, err := s.restoreRoom(&file.Rooms[i], now, wall)
 		switch {
@@ -246,6 +253,7 @@ func (s *Server) restore() {
 }
 
 // restoreRoom rebuilds one saved room; nil without error when it has expired.
+// The caller holds s.mu, or nothing else uses s.
 func (s *Server) restoreRoom(rec *roomRecord, now int64, wall time.Time) (*Room, error) {
 	if !validCode(rec.Code) || s.rooms[rec.Code] != nil {
 		return nil, errors.New("bad or duplicate code")
@@ -258,14 +266,20 @@ func (s *Server) restoreRoom(rec *roomRecord, now int64, wall time.Time) (*Room,
 	}
 	createdMs := min(rec.CreatedAt, wallMs)
 	age := maxAgeMs - (wallMs - createdMs)
+	if rec.MediaControl == "" {
+		rec.MediaControl = controlHost
+	}
 	if rec.Rev < 1 || rec.Epoch < 0 || !(rec.Rate >= minRate && rec.Rate <= maxRate) ||
-		(rec.Control != controlHost && rec.Control != controlEveryone) || rec.PeerSeq < 0 ||
+		(rec.Control != controlHost && rec.Control != controlEveryone) ||
+		(rec.MediaControl != controlHost && rec.MediaControl != controlEveryone) || rec.PeerSeq < 0 ||
 		len(rec.Participants) < 1 {
 		return nil, errors.New("bad room fields")
 	}
 	r := newRoom(s, rec.Code, now)
+	r.mu.Lock() // the timers armed below run under r.mu
+	defer r.mu.Unlock()
 	r.createdAt = time.UnixMilli(createdMs)
-	r.rev, r.epoch, r.rate, r.control, r.locked, r.peerSeq = rec.Rev, rec.Epoch, rec.Rate, rec.Control, rec.Locked, rec.PeerSeq
+	r.rev, r.epoch, r.rate, r.control, r.mediaControl, r.locked, r.peerSeq = rec.Rev, rec.Epoch, rec.Rate, rec.Control, rec.MediaControl, rec.Locked, rec.PeerSeq
 	if rec.Media != nil {
 		media := json.RawMessage(*rec.Media)
 		duration, err := validateMedia(media)

@@ -176,6 +176,8 @@ final class Room {
     required this.locked,
     required this.waitingOn,
     required this.participants,
+    this.autoplay = true,
+    this.mediaControl = Control.host,
   });
 
   /// Reads a snapshot: `joined.room`, or the snapshot members of a `room` message ([parseRoomMessage]).
@@ -188,6 +190,8 @@ final class Room {
   /// - The room doesn't have exactly one host.
   /// - `waitingOn` is invalid.
   /// - The room is idle at a position other than 0.
+  /// - `autoplay` is not a boolean, or is false outside `waiting`.
+  /// - `mediaControl` is present but not `host` or `everyone`.
   factory Room.fromJson(Map<String, Object?> json) {
     final read = JsonObject(json);
     final code = read.string('code');
@@ -200,6 +204,13 @@ final class Room {
     final waitingOn = [for (final id in read.list('waitingOn')) _peerId(id is String ? id : '', 'waitingOn')];
     if (waitingOn.toSet().length != waitingOn.length) throw const FormatException('waitingOn repeats a peer ID');
     if (waitingOn.isNotEmpty && phase != Phase.waiting) throw const FormatException('waitingOn outside waiting');
+    // Absent means true; a present null is no boolean.
+    final autoplay = json.containsKey('autoplay') ? json['autoplay'] : true;
+    if (autoplay is! bool) throw const FormatException('autoplay is not a boolean');
+    if (!autoplay && phase != Phase.waiting) throw const FormatException('autoplay is false outside waiting');
+    // Absent means host; a present null is no mode.
+    final mediaControl = json.containsKey('mediaControl') ? json['mediaControl'] : 'host';
+    if (mediaControl is! String) throw const FormatException('mediaControl is not a string');
     final participants = [
       for (final p in read.list('participants')) Participant.fromJson(JsonObject.of(p, 'participant').map),
     ];
@@ -216,6 +227,8 @@ final class Room {
       locked: read.boolean('locked'),
       waitingOn: List.unmodifiable(waitingOn),
       participants: List.unmodifiable(participants),
+      autoplay: autoplay,
+      mediaControl: _byName(Control.values, mediaControl, 'mediaControl'),
     );
   }
 
@@ -238,6 +251,13 @@ final class Room {
 
   /// Every participant, connected or not, in join order.
   final List<Participant> participants;
+
+  /// Whether the room plays once the barrier releases. False only while a `setMedia` that asked to start paused
+  /// waits; true when the relay leaves it out.
+  final bool autoplay;
+
+  /// Who may set and clear the media. The relay's own default, `host`, when it leaves it out.
+  final Control mediaControl;
 
   /// The room position at relay time [relayTimeMs] for media of [durationMs] (SPEC.md §12.2).
   int positionAt(int relayTimeMs, int durationMs) => timeline.positionAt(
@@ -281,32 +301,42 @@ final class Room {
           other.control == control &&
           other.locked == locked &&
           _listEquals(other.waitingOn, waitingOn) &&
-          _listEquals(other.participants, participants);
+          _listEquals(other.participants, participants) &&
+          other.autoplay == autoplay &&
+          other.mediaControl == mediaControl;
 
   @override
   int get hashCode => Object.hash(rev, code, epoch, phase, positionMs, atMs, rate, control, locked,
-      Object.hashAll(waitingOn), Object.hashAll(participants));
+      Object.hashAll(waitingOn), Object.hashAll(participants), autoplay, mediaControl);
 
   @override
   String toString() => 'Room($code, rev $rev, epoch $epoch, ${phase.name} at $positionMs from $atMs × $rate, '
-      '${control.name}${locked ? ', locked' : ''}, waitingOn: $waitingOn, $participants)';
+      '${control.name}${locked ? ', locked' : ''}${autoplay ? '' : ', paused start'}, media: ${mediaControl.name}, waitingOn: $waitingOn, $participants)';
 }
 
 /// The action a `room` message carries (SPEC.md §9.1): its [kind], an open set, and the peer ID that caused it, null
 /// for the relay.
 typedef RoomAction = ({String kind, String? by});
 
-/// Reads a `room` message: its snapshot, and its `action` when present. Throws [FormatException] when either breaks
-/// SDK.md §8: the action, when present, is an object with `kind` a non-empty string and `by` null or a peer ID. The
-/// `media` member isn't read here.
-({Room room, RoomAction? action}) parseRoomMessage(Map<String, Object?> json) {
+/// Reads a `room` message: its snapshot with its hold revision, and its `action` when present. Throws
+/// [FormatException] when either breaks SDK.md §8: the action, when present, is an object with `kind` a non-empty
+/// string and `by` null or a peer ID. The `media` member isn't read here.
+({Room room, int? holdRev, RoomAction? action}) parseRoomMessage(Map<String, Object?> json) {
   final room = Room.fromJson(json);
+  final holdRev = parseHoldRev(json);
   final action = JsonObject(json).optObject('action');
-  if (action == null) return (room: room, action: null);
+  if (action == null) return (room: room, holdRev: holdRev, action: null);
   final kind = action.string('kind');
   if (kind.isEmpty) throw const FormatException('action.kind is empty');
   final by = action.nullableString('by');
-  return (room: room, action: (kind: kind, by: by == null ? null : _peerId(by, 'action.by')));
+  return (room: room, holdRev: holdRev, action: (kind: kind, by: by == null ? null : _peerId(by, 'action.by')));
+}
+
+/// Reads a snapshot's hold revision, kept outside [Room]: absent is null, and anything but an int ≥ 0 throws
+/// [FormatException] (SDK.md §8).
+int? parseHoldRev(Map<String, Object?> json) {
+  final read = JsonObject(json);
+  return read.has('holdRev') ? _atLeast(read, 'holdRev', 0) : null;
 }
 
 bool _listEquals<T>(List<T> a, List<T> b) {

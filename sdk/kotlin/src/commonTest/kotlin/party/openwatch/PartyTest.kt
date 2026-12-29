@@ -285,9 +285,15 @@ class PartyTest {
         return JsonObject(roomMessage(rev, *peers) + fields + listOfNotNull(media?.let { "media" to it }))
     }
 
-    /** The `room` (rev [rev]) that starts [epoch] with [media], paused at 0. */
-    private fun newEpoch(rev: Long, epoch: Long, media: Media, host: Boolean = false): JsonObject =
-        snapshot(rev, "paused", host, epoch = epoch, media = media.toJson())
+    /**
+     * The `room` (rev [rev]) that starts [epoch] with [media], paused at 0. As [host], the epoch is this party's own
+     * `setMedia`, so it carries this party's `media` action, which answers that `setMedia` (SDK.md §10.2).
+     */
+    private fun newEpoch(rev: Long, epoch: Long, media: Media, host: Boolean = false): JsonObject {
+        val room = snapshot(rev, "paused", host, epoch = epoch, media = media.toJson())
+        if (!host) return room
+        return JsonObject(room + ("action" to buildJsonObject { put("kind", "media"); put("by", "p2") }))
+    }
 
     /** Relay time: the fake relay answers pings at once with local time + 1 000 000. */
     private fun TestScope.relayNow(): Long = testScheduler.currentTime + 1_000_000
@@ -495,7 +501,7 @@ class PartyTest {
         a.refusal = refusal
         s.socket.reply(snapshot(rev = 3, phase = "playing", atMs = relayNow()))
         runCurrent()
-        assertSame(refusal, assertIs<PartyEvent.PlayBlocked>(s.events.single()).error)
+        assertSame(refusal, s.events.filterIsInstance<PartyEvent.PlayBlocked>().single().error)
     }
 
     @Test
@@ -506,9 +512,56 @@ class PartyTest {
         s.socket.reply(snapshot(rev = 3, phase = "playing", atMs = relayNow()))
         runCurrent()
         assertEquals(PlayerState.LOADING, s.party.state.value.player)
-        assertIs<PartyEvent.PlayBlocked>(s.events.single())
+        s.events.filterIsInstance<PartyEvent.PlayBlocked>().single()
         advanceTimeBy(600)
         assertEquals(2, a.log.count { it == "play" }, "the lane goes on: ${a.log}")
+    }
+
+    @Test
+    fun anAdaptersOwnCancellationOfACommandDoesNotDropTheCommandsQueuedAfterIt() = runTest {
+        val a = TestPlayer()
+        val s = boundSession(a)
+        val seek = CompletableDeferred<Unit>()
+        a.held = seek
+        s.socket.reply(snapshot(rev = 3, phase = "paused", positionMs = 120_000))
+        runCurrent()
+        assertTrue(a.log.last().startsWith("seek"), "${a.log}")
+        // While the seek runs, a new epoch with other media needs the old file paused.
+        s.socket.reply(newEpoch(rev = 4, epoch = 2, movie.copy(title = "Ronin"), host = true))
+        runCurrent()
+        a.held = null
+        seek.completeExceptionally(CancellationException("the player's own seek timeout"))
+        runCurrent()
+        assertEquals("pause", a.log.last(), "the lane goes on: ${a.log}")
+    }
+
+    // -- Leaving while an answer is due (SDK.md §7.2, §14) ------------------------------------------------------------
+
+    @Test
+    fun leaveThenCloseWhileAJoinAwaitsItsAnswerStillLeavesTheRoomItJoined() = runTest {
+        val f = fixture()
+        val joining = async { runCatching { f.party.join("k7m-q2x") } }
+        val socket = f.relay.sockets.receive()
+        socket.next("join")
+        f.party.leave()
+        f.party.close()
+        assertEquals(PartyException.CANCELLED, assertIs<PartyException>(joining.await().exceptionOrNull()).code)
+        socket.reply(joined(rev = 1))
+        withTimeout(10_000) { socket.next("leave") }
+        assertEquals(1000, socket.closedByClient)
+    }
+
+    @Test
+    fun leaveThenCloseWhileAResumeAwaitsItsAnswerStillLeavesTheRoomItRejoined() = runTest {
+        val s = joinedSession()
+        s.socket.drop(1001)
+        val next = s.relay.sockets.receive()
+        next.next("resume")
+        s.party.leave()
+        s.party.close()
+        next.reply(joined(rev = 2))
+        withTimeout(10_000) { next.next("leave") }
+        assertEquals(1000, next.closedByClient)
     }
 
     // -- resolveAgain (SDK.md §9.1) -----------------------------------------------------------------------------------

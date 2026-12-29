@@ -125,8 +125,9 @@ These values are constants, not settings:
 |nudge|× 0.96 ahead, × 1.04 behind, until under 150 ms|§11|
 |seek threshold|2000 ms with rate control and 1000 ms without, or the adapter's seek accuracy when larger|§11|
 |held seek threshold|500 ms, or the adapter's seek accuracy when larger|§10, §11|
-|seek lead|250 ms|§11|
-|seek cooldown|2000 ms|§11|
+|seek lead|t + a margin of t / 4 ms, at least 250 and at most 5000, where t is the last seek's duration plus the last play's; 250 ms before any has finished|§11|
+|seek cooldown|2000 ms; after 3 catch-ups in a row, s + 5000 ms, doubling with each further catch-up to at most s + 30000 ms|§11|
+|catch-up wait|at most 10000 ms|§11|
 |end margin|1000 ms|§11|
 |rate tolerance|0.001|§11|
 |command hold|2000 ms|§12|
@@ -252,6 +253,8 @@ The SDK ignores a `pong` whose `id` is unknown or already answered. The first `p
 
 The round trip is `rtt = now − sentAt`. The SDK ignores the pong when `rtt` is below 0 or above 1000, and keeps a round trip of exactly 1000. Otherwise the pong gives a sample with `offset = serverTime − (sentAt + rtt / 2)`.
 
+A connection whose pongs all take longer never yields a sample, though it isn't silent. §7.1 bounds how long a member connection may go without one.
+
 ### The window
 
 The samples go into a window. Before adding a sample, the SDK checks for a clock step. When the window isn't empty and `|offset − best.offset| > (rtt + best.rtt) / 2 + 100`, it clears the window first. A difference exactly at the limit keeps the window, and an ignored pong never steps.
@@ -295,6 +298,8 @@ This section covers the party's connections, how `create` and `join` start a ses
 A connection must open within the connect timeout of §2, or the attempt has failed. A `joined`, or an `error` with a matching `re`, must answer within the connect timeout after the SDK sends its request. While the SDK waits, it ignores other `error`s. A connection that closes early has failed. For `resume`, the timeout covers the `joined` plus a first clock sample, as §14 says.
 
 When a `create` or `join` fails in one of these ways, the call fails with `unreachable`. A failed reconnect attempt is retried, as §14 describes.
+
+After `create` or `join`, the party is a member from the `joined` on, but it can follow the room only once it knows relay time. So that connection must also yield an accepted clock sample (§5) within the same connect timeout of sending `create` or `join`. When it hasn't, the SDK closes it with status 1000 and treats that as a drop with no status, which §14 resumes. A connection that won the race of §6 already has a sample. The timeout is the one a resume attempt already allows for its first sample, so a connection that can't give one in time is treated alike on both paths.
 
 The SDK ignores unknown message `type`s and unknown members.
 
@@ -345,7 +350,7 @@ On `joined`, the SDK goes through these steps in order:
 
 1. It keeps what a resume under §14 needs: the relay URL, the code, the peer ID and the token.
 2. It accepts the snapshot as the `room` baseline of §8, at any `rev`.
-3. It handles the media and the epoch by §8–§9. After a reconnect, it does so only if the epoch changed, as §14 says.
+3. It handles the media and the epoch by §8–§9. After a reconnect, it does so only if the epoch or the media changed, as §14 says.
 4. It sends `status` as §10 describes.
 
 After a reconnect, the SDK also compares the participants with those from before the drop, for the events of §15. It then handles, in order, the messages that arrived before it switched to this connection.
@@ -402,7 +407,7 @@ An ended party may start over.
 
 ## 8. Room state
 
-The relay sends the room's state as snapshots. This section defines how the SDK checks relay input, when it accepts a snapshot, how a new epoch starts, and how the SDK derives the host, the controller and the position.
+The relay sends the room's state as snapshots. This section defines how the SDK checks relay input, when it accepts a snapshot, how a new epoch starts, and how the SDK derives the host, the controller, the media setter and the position.
 
 The SDK checks all relay input before it changes any state, and input that fails changes nothing. The SDK ignores non-objects, a `type` that isn't a string, and unknown `type`s.
 
@@ -421,12 +426,15 @@ In these rules, an "int" is a JSON number that is integral as a double and withi
 |`rev`|an int ≥ 1|
 |`code`|matches `^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{6}$`|
 |`epoch`, `atMs`|ints ≥ 0|
+|`holdRev`|absent, or an int ≥ 0|
 |`phase`|`idle`, `paused`, `waiting` or `playing`|
 |`positionMs`|an int from 0 to 604800000, and 0 when `phase` is `idle`|
 |`rate`|a number from 0.5 to 2.0|
 |`control`|`host` or `everyone`|
+|`mediaControl`|absent, `host` or `everyone`|
 |`locked`|a boolean|
 |`waitingOn`|distinct strings matching `^[A-Za-z0-9_-]{1,16}$`, non-empty only in `waiting`|
+|`autoplay`|absent, or a boolean that is false only in `waiting`|
 |`action`|in a `room` only: absent, or an object as described below|
 |`participants`|non-empty, with exactly one entry whose `host` is true, and each entry as described below|
 
@@ -496,7 +504,9 @@ The SDK ignores other messages that fail their schema:
 
 The party's epoch is the `epoch` of the last `joined` or accepted `room` it processed. Epochs are compared only for equality, never for order.
 
-The party's own entry is the first entry in `participants` with its peer ID. A snapshot may have none. The host is the entry whose `host` is true. The party is a controller when it is the host, or when its own entry is present and `control` is `everyone`.
+The party's hold revision is the `holdRev` of the last `joined` or accepted `room` it processed, or none when that snapshot has none. Hold revisions, like epochs, are compared only for equality. The hold revision is not part of `Room` (§16.6).
+
+The party's own entry is the first entry in `participants` with its peer ID. A snapshot may have none. The host is the entry whose `host` is true. The party is a controller when it is the host, or when its own entry is present and `control` is `everyone`. It is a *media setter* when it is the host, or when its own entry is present and `mediaControl` is `everyone`. A snapshot without `mediaControl` counts as `host`.
 
 ### Position
 
@@ -518,7 +528,7 @@ Matching runs on every new epoch. A new epoch comes with:
 
 - an accepted `room` of another epoch, as §8 describes
 - a `joined` answering `create` or `join`
-- a reconnect's `joined`, only when its epoch differs, as §14 says
+- a reconnect's `joined`, only when its epoch or its media differs, as §14 says
 
 Each new epoch first cancels any matching, which means the resolver call and probes in flight, and ignores their results. It sets the offset of §13 to 0, sets `choice` and `mismatch` to null and empties `candidates`. What follows depends on the media.
 
@@ -537,7 +547,7 @@ The media is the party's own when the descriptor equals the one this party last 
 
 The choice persists through the epoch.
 
-"Last sent" is recorded at the `setMedia` call, and kept if the relay refuses it. It survives `clearMedia` and others' media, and resets only at the party's end. Equality is by value, so another host's identical descriptor is own media again.
+"Last sent" is recorded when the SDK sends the `setMedia`, so a call still waiting under §10.2 doesn't count yet. It is kept if the relay refuses it. It survives `clearMedia` and others' media, and resets only at the party's end. Equality is by value, so another participant's identical descriptor is own media again.
 
 #### Other media
 
@@ -752,6 +762,7 @@ A `status` carries these fields:
 |`match`|§9, or null while the room has no media|
 |`offsetMs`|the offset (§13)|
 |`rttMs`|the clock's best round trip, absent before the first sample|
+|`holdRev`|the hold revision (§8), absent when there is none|
 
 `rttMs` is read at send time and never compared. A change of `rttMs` alone never sends a `status`.
 
@@ -763,9 +774,15 @@ Away is set by `detachPlayer`, unless that call names an adapter that isn't atta
 
 #### Attaching and detaching
 
-`attachPlayer(player, ref)` attaches `player` as the player of `ref`. The `ref` is that of the file the player has open. Normally that is `state.choice.ref` exactly as published, or, as host, the `ref` passed to `setMedia`.
+`attachPlayer(player, ref)` attaches `player` as the player of `ref`. The `ref` is that of the file the player has open. Normally that is `state.choice.ref` exactly as published, or, for media this party set, the `ref` passed to `setMedia`.
 
-Another attached adapter is released first, as §11.2 describes. The adapter already attached keeps its lane and queued commands, and takes the new `ref`. `attachPlayer` clears away, re-evaluates binding and steps as §11.1 says.
+Another attached adapter is released first, as §11.2 describes. The adapter already attached keeps its lane and takes the new `ref`. With the same `ref` it keeps its queued commands too. With another `ref` it holds another file, so nothing queued for the old file may reach it:
+
+- Its commands that haven't started are dropped, except a rate restore of §11.2.
+- A command already running finishes, and its outcome is ignored.
+- The time of its last seek is cleared, so the old file's cooldown doesn't apply. The seek and play durations of §11.1 stay, since they belong to the adapter.
+
+`attachPlayer` clears away, re-evaluates binding and steps as §11.1 says.
 
 `attachPlayer` works while `idle` or `ended` too, and an adapter attached then stays attached into the next session (§7.2).
 
@@ -784,7 +801,9 @@ Bound is a condition, re-evaluated whenever one of its inputs changes. The adapt
 
 Every new epoch unbinds first, then re-evaluates, as §9.1 says.
 
-When the condition turns true, the adapter binds. Nudging is off, and the applied rate becomes the room rate. When the adapter can set rates, one `setRate` of that rate is queued. Afterwards the SDK tracks the rate it last set.
+When the condition turns true, the adapter binds. Nudging is off, and the applied rate is unknown. When the adapter can set rates, one `setRate` of the room rate is queued.
+
+The applied rate is the rate the player is known to play at. Each `setRate` the SDK issues on the bound adapter, from binding, a step or `setRate()`, sets it to that rate when the call returns and makes it unknown when the call throws, as long as the binding it was issued under holds. While the adapter can't set rates, the applied rate is unknown, so the first step after the adapter gains rate control sets the rate.
 
 When the condition turns false, the adapter unbinds. The play timer of §11.2 stops, and queued commands stay.
 
@@ -792,13 +811,23 @@ So the SDK never commands a player that holds another file. An open that finishe
 
 #### Pending setMedia
 
-`setMedia` is pending from the call until one of these arrives: an accepted `room` with a new epoch, a `joined` with a new epoch, or an `error` with `re` `setMedia`. The call unbinds without a pause. A reconnect's `joined` with the same epoch sends it again or ends it, as §14 describes.
+One `setMedia` of this party is in flight at a time. It is in flight from sending until one of these answers it:
 
-When it stops being pending, the SDK re-evaluates binding and steps. So a host may call `setMedia(media, ref)` and `attachPlayer(player, ref)` in either order.
+- an accepted `room` that starts a new epoch with non-null media and carries this party's own action of kind `media`
+- an `error` with `re` `setMedia`
+- a reconnect's `joined`, as §14 says
+
+The relay handles a connection's messages in order, and this party never has a second `setMedia` there, so the first of these after the send is its answer. Other new epochs leave it in flight: a `clearMedia` starts an epoch with null media, though its action is this party's too, and another participant's `setMedia` carries their action.
+
+A `setMedia` call while one is in flight sends nothing yet. It waits, and replaces a call already waiting, since only the latest choice counts. When the one in flight is answered, the SDK handles the answer first, so a new epoch is checked against the descriptor in flight (§9.1). Then, if the party is a media setter in the snapshot of that moment, it sends the waiting call, which is in flight in turn. Otherwise it drops it. On a `joined`, that send comes right after the `status` of §7.3. `clearMedia` drops a waiting call, which would otherwise follow it. It also keeps a resume from sending the one in flight again, since the clear came after it, and a call made after the clear then goes out in its place (§14).
+
+`setMedia` is pending from the call until none of this party's is in flight. The call unbinds without a pause. A reconnect's `joined` answers the one in flight, sends it again or ends it, as §14 describes.
+
+When it stops being pending, the SDK re-evaluates binding and steps. So a media setter may call `setMedia(media, ref)` and `attachPlayer(player, ref)` in either order.
 
 #### Blocked
 
-Blocked means the player refused to start. It turns true when a `play` the SDK issued on the bound adapter throws and the adapter then reads `paused`. A browser does this when its autoplay policy wants a user gesture. When blocked turns true, the SDK emits the `PlayBlocked` event of §15.
+Blocked means the player refused to start. It turns true when a `play` the SDK issued on the bound adapter throws while that binding still holds, and the adapter then reads `paused`. A browser does this when its autoplay policy wants a user gesture. When blocked turns true, the SDK emits the `PlayBlocked` event of §15.
 
 Blocked turns false when the adapter's `paused` reads false, on unbinding, and when the room's `phase` isn't `playing`.
 
@@ -812,24 +841,25 @@ The step of §11.2 still issues `play`. The app asks the user to start the playe
 2. When `match.state` is `unavailable`, it is `idle`.
 3. When away, it is `idle`.
 4. When not bound, it is `loading`.
-5. When bound and the first frame isn't shown, or a seek the SDK issued is queued or running, it is `loading`.
+5. When bound and the first frame isn't shown, a seek the SDK issued is queued or running, or a catch-up of §11.2 is under way, it is `loading`.
 6. When bound, the room is `playing` and relay time is unknown, it is `loading`.
 7. When held (§11.2) and `|position − holdAt| > max(500, seek accuracy)`, it is `loading`.
 8. When blocked, it is `loading`.
 9. When buffering, it is `buffering` if the room is running as §8 defines it and not held, and `loading` otherwise.
-10. Otherwise it is `ready`.
+10. When the room is running and not held, relay time is known, and the step of §11.2 would find the player far: `|drift|` past the seek threshold, and not with the target and the player both within the end margin. Then it is `loading`.
+11. Otherwise it is `ready`.
 
-Here `ready` means what `SPEC.md` §7.5 and §16.4 define: able to play at once, and close enough that following needs no seek. An app that takes part without playing calls `detachPlayer()` after each join.
+Here `ready` means what `SPEC.md` §7.5 and §16.4 define: able to play at once, and close enough that following needs no seek. Rule 10 applies whether or not the step has queued the seek yet: while a command runs ahead of it, or while the seek waits for the cooldown, the player still needs one. An app that takes part without playing calls `detachPlayer()` after each join.
 
 ### 10.3 When to send
 
 The SDK sends `status` at these times:
 
 - right after every `joined`, with the last-sent values cleared
-- when `epoch`, `player`, `match` or `offsetMs` differs from the last `status` sent on this connection
+- when `epoch`, `holdRev`, `player`, `match` or `offsetMs` differs from the last `status` sent on this connection
 - 15000 ms after the last `status`, a heartbeat that every send restarts
 
-At most one `status` goes out per 250 ms. A change inside the spacing goes out when the 250 ms are up, with the values of that moment, if they still differ. A `status` whose `epoch` differs from the last one sent skips the spacing.
+At most one `status` goes out per 250 ms. A change inside the spacing goes out when the 250 ms are up, with the values of that moment, if they still differ. A `status` whose `epoch` or `holdRev` differs from the last one sent skips the spacing.
 
 No `status` is sent while reconnecting, and the status timers stop at the drop. The SDK reads the adapter on every tick of §11.1, on `playerChanged()` and once the attached adapter's lane is empty.
 
@@ -840,6 +870,8 @@ The first `status` of a new epoch decides this participant's part in the room's 
 - `ready` stops it holding the room.
 
 A user who won't open the new media is taken out of the wait by `detachPlayer()` or `declineMismatch()`, as soon as the app knows.
+
+An accepted snapshot updates the player state of §10.2 before the SDK decides whether to send. So every status's `player` is derived from the snapshot its `epoch` and `holdRev` come from. The first `status` of a new hold revision decides this participant's part in that hold's wait as for a new epoch: `loading` keeps the room waiting, and `ready` stops it holding the room.
 
 ## 11. Following the room
 
@@ -858,12 +890,13 @@ A step also runs at once after any of these:
 - `playerChanged()`
 - the end of a command hold
 - the play timer firing
+- the attached adapter's lane emptying after it ran a seek
 
 #### Command lanes
 
 Each adapter has its own command lane. Its commands run one at a time, in order, and each is awaited. A failing command is ignored, since the next step corrects it. Lanes of different adapters never wait for each other.
 
-No step starts while a command on the attached adapter's lane is queued or running. A step requested meanwhile is remembered as one flag, and runs once that lane's last queued command finishes. Several requests become one step.
+No step starts while a command on the attached adapter's lane is queued or running. A step requested meanwhile is remembered as one flag, and runs once that lane's last queued command finishes. Several requests become one step. A lane that ran a seek also runs one step when it empties, requested or not, so that a catch-up's wait starts at once.
 
 No step runs during a command hold of §12, and the hold's end runs one.
 
@@ -879,17 +912,42 @@ A step reads these inputs:
 - the applied rate
 - whether the SDK is nudging
 - the milliseconds since the SDK last issued a seek on this adapter, on the local clock, or null when it never has
+- the seek duration below, or null when no seek has taught one
+- the play duration below, or null when no play has taught one
+- the catch-up state the previous step left: whether a catch-up is under way, and the count of catch-ups in a row
+
+#### Seek duration
+
+The seek duration is how long the adapter takes to land a seek. The SDK times each seek it issues on the attached adapter, on the local clock, from the moment it queues the seek to the moment the adapter's `seek` returns. A finished seek sets the duration when all of these hold:
+
+- It didn't throw.
+- No later SDK seek was issued while it ran.
+- Its adapter is still the attached one, with the ref it had when the seek was issued.
+
+The duration belongs to the adapter, as the time of the last seek does: attaching another adapter clears both, and so does the start of a session.
+
+#### Play duration
+
+The play duration is how long the adapter takes to start playing. The SDK times each `play` a step issues on the attached adapter, on the local clock, from the moment the adapter's `play` is called to the moment it returns. A finished play sets the duration when it didn't throw and the binding of §10.2 it was issued under still holds.
+
+Like the seek duration, the play duration belongs to the adapter: attaching another adapter clears it, and so does the start of a session.
 
 ### 11.2 The step
 
 A step compares the player with the room, and queues the commands that bring it back in line:
 
 ```
-if phase is idle: no action; nudging = false; stop.
+if phase is idle: no action; nudging = false; catchingUp = false; catchUps = 0; stop.
 a      = the adapter's seek accuracy
-cooled = the SDK never seeked on this adapter, or issued its last seek ≥ 2000 ms ago
+s      = the seek duration of §11.1, or 0 when null
+p      = the play duration of §11.1, or 0 when null
+t      = s + p                                        # from issuing the seek to the player running
+lead   = t + min(5000, max(250, floor(t / 4)))        # ms of relay time
+cooled = the SDK never seeked on this adapter, or issued its last seek ≥ cooldown ago, where
+         cooldown = 2000 when catchUps < 3, else s + min(30000, 5000 × 2^(catchUps − 3))
 end    = adapter.durationMs − 1000 (at least 0) when the adapter knows a duration > 0, else none
 clamp(x) = max(0, x), and at most end when end exists
+needsRate(r) = the adapter can set rates and (the applied rate is unknown or |applied − r| > 0.001)
 anchor = positionMs + offsetMs                        # local position at atMs
 
 held = phase is paused or waiting
@@ -900,43 +958,84 @@ if phase is playing:
 if held:
     holdAt = clamp(anchor)
     pause                        if the adapter isn't paused
-    setRate(rate)                if it can set rates and |applied − rate| > 0.001
+    setRate(rate)                if needsRate(rate)
     seek(holdAt)                 if |position − holdAt| > max(500, a) and cooled
-    nudging = false; start the play timer for playIn when set; stop.
+    nudging = false; catchingUp = false; catchUps = 0
+    start the play timer for playIn when set; stop.
 
 target   = max(0, P(now) + offsetMs)
 nudging  = nudging and the adapter can set rates
-if end exists and target ≥ end and position ≥ end:    # both at the local file's end
-    setRate(rate) if it can set rates and |applied − rate| > 0.001; nudging = false; stop.
-if the adapter is buffering: no action; stop.
+if end exists and target ≥ end and position ≥ end:    # both within the local file's end margin
+    setRate(rate)                if needsRate(rate)
+    play                         if the adapter is paused and position < adapter.durationMs
+    nudging = false; catchingUp = false; catchUps = 0; stop.
 
 drift = position − target
-seek  = false
+if catchingUp and the adapter is paused and drift > 0 and position ≤ durationMs + offsetMs:
+    wait = ceil(drift / rate) − p                     # the catch-up's wait, less the time to start
+    if wait ≤ 10000:
+        setRate(rate)            if needsRate(rate)
+        nudging = false
+        if wait > 0: start the play timer for wait; stop.
+        play; catchingUp = false; stop.
+catchingUp = false
+if the adapter is buffering: no action; stop.
+
+far = false
 with rate control:
-    |drift| > max(2000, a):  nudging = false; seek = cooled
+    |drift| > max(2000, a):  nudging = false; far = true
     else if nudging:         nudging = (|drift| ≥ 150)
     else if |drift| > 350:   nudging = true
 without rate control:
-    |drift| > max(1000, a):  seek = cooled
+    |drift| > max(1000, a):  far = true
+
+if far and cooled:                                    # a catch-up
+    landing = clamp(P(now + lead) + offsetMs)
+    atEnd   = end exists and landing = end
+    pause                        if the adapter isn't paused and not atEnd
+    setRate(rate)                if needsRate(rate)
+    seek(landing)
+    play                         if the adapter is paused and atEnd
+    nudging = false; catchingUp = not atEnd; catchUps = catchUps + 1; stop.
+
+if not far and the adapter isn't paused: catchUps = 0
 want = nudging ? rate × (drift > 0 ? 0.96 : 1.04) : rate
-setRate(want)                if it can set rates and |applied − want| > 0.001
-seek(clamp(target + 250))    if seek
+setRate(want)                if needsRate(want)
 play                         if the adapter is paused
 ```
 
-Here `P(now)` is the room position of §8, and `rate` is the room's. Each product and quotient is its own double, as §2 requires. A `setRate` action's rate is rounded to 6 decimals, and the applied rate becomes that rounded value.
+Here `P(t)` is the room position of §8 at relay time `t`, `durationMs` is the media's, and `rate` is the room's. Each product and quotient is its own double, as §2 requires. A `setRate` action's rate is rounded to 6 decimals, and the applied rate becomes that rounded value once the call returns (§10.2).
 
 Actions run in the order pause, setRate, seek, play, each queued as §11.1 says. Issuing a seek records its time, for `cooled`. From then until it finishes, the seek counts as in flight for §10.2. Step seeks never go past the end margin.
+
+#### The end margin
+
+The end margin keeps seeks off the last second of the local file, which a shorter file than the room's would otherwise reach and loop on. It applies to seeks only. When both the target and the player are within it, the step neither seeks nor corrects drift, and a paused player is started unless it is at its file's actual end, `position ≥ adapter.durationMs`. So a clip shorter than the margin plays, and so does a player paused in its last second when the room resumes.
+
+#### Catch-up
+
+A catch-up brings a running player that is too far from the room back to it. A seek takes time to land, a paused player takes time to start, and the room plays on meanwhile. So the catch-up seeks to where the room will be once the seek has landed and the player runs again, `lead` ms of relay time from now, and pauses the player there:
+
+- The lead is the last seek's duration plus the last play's, with a margin of a quarter of their sum, at least 250 ms and at most 5000 ms. With no duration known yet, it is 250 ms. Only the margin is capped: however long a steady seek takes, the forecast covers it.
+- A player that lands ahead waits paused, with the room's rate applied. The play timer issues `play` the play duration before the room reaches it, so that the player starts as the room arrives. It doesn't seek back.
+- A player that lands behind gets another catch-up when it is still past the seek threshold and cooled. That one leads by the durations that just made it late.
+- A landing at the end margin has nothing to wait for, so the player plays from there at once.
+
+So for a player whose seeks and starts take a steady time, the first catch-up issued once both its seek and its play have been timed lands ahead and starts in step. With both timed already, that is the first catch-up. With neither, it can be the third: the first leads by 250 ms and lands behind, the second leads by the seek alone and lands ahead, and its `play`, timed for the first time, can leave it behind again. The wait counts as a catch-up under way, so the player reports `loading`, never `buffering`, until its `play` is issued (§10.2).
+
+Each step re-evaluates the wait. The wait ends with `play` once the room is within the play duration of the player. It ends without one when the room has reached the player, when the player isn't paused, when the room holds, and when the player is further ahead than `durationMs + offsetMs` or than 10000 ms of waiting. A catch-up also ends, and its count starts over, on binding and unbinding, on `setOffset` and on a local `seek` command. A step that then finds the player too far away seeks it again at once, as far as the cooldown allows.
+
+`catchUps` counts the catch-ups in a row that haven't brought the player within the seek threshold. After 3, the next one waits for the backoff in `cooled`, counted from the end of the last seek, while the player plays on and reports as usual. A running player within the threshold, a held room and the player at its file's end set the count back to 0. A paused player within the threshold doesn't: its `play` may still take long enough to leave it behind.
 
 #### Seek accuracy
 
 `a` is the adapter's `seekAccuracyMs` of §16.4, read at every step. It says how far from the requested position a seek may land, such as a player's keyframe distance. A value that isn't an integer ≥ 0 counts as 0.
 
-`a` raises every seek threshold, here and in §10.2. The nudge thresholds, 350 and 150, and the seek lead don't change. A player that can't seek at all declares a very large value, and is followed by rate only.
+`a` raises every seek threshold, here and in §10.2. The nudge thresholds, 350 and 150, the seek lead and the catch-up's wait don't change. A player that can't seek at all declares a very large value, and is followed by rate only.
 
 #### The play timer
 
-A step that holds with `playIn` starts a one-shot play timer for `playIn` ms, which runs a step. Each step replaces or cancels the timer, and unbinding cancels it. Its delay is clamped as §2 says.
+A step that holds with `playIn`, or a catch-up that waits, starts a one-shot play timer for that many ms, which runs a step. Each step replaces or cancels the timer, and unbinding cancels it. Its delay is clamped as §2 says.
 
 #### Releasing an adapter
 
@@ -944,8 +1043,10 @@ Three things release an adapter: `detachPlayer`, `attachPlayer` with another ada
 
 - The adapter's commands that haven't started are dropped.
 - A command already running finishes on its lane, and its outcome is ignored.
-- If the SDK was nudging, one `setRate` of the room rate, captured at that moment, is queued on the released lane. It runs, also after `close()`.
+- If the last `setRate` that started on the adapter was a step's nudge, one `setRate` of the room rate, captured at that moment, is queued on the released lane. It runs, also after `close()`.
 - Nothing else reaches that adapter.
+
+The restore follows what the adapter last started, not the step's nudging state: unbinding, by `choose`, a pending `setMedia` or a hold that turns the condition of §10.2 false, doesn't end the nudge on the player, and a `setRate` of another rate that a release drops before it starts doesn't either.
 
 `detachPlayer` and `close()` return a completion, whose type §16.8 gives per language. It settles, never failing, once no released adapter has a command running or queued, and at once when none has. An adapter command must finish or throw, and until it does, the completion waits. An app awaits the completion before disposing a player.
 
@@ -967,9 +1068,10 @@ Each command checks its preconditions, applies its local effect and sends one me
 |`pause()`|member, media, controller|the adapter pauses|`pause`, `positionMs` = max(0, adapter position − offset) when bound, else absent|
 |`seek(ms)`|member, media, controller, `ms` an int ≥ 0, `ms − offset` and the sent position ints (§2)|the adapter seeks to `ms`|`seek`, `positionMs` = max(0, `ms` − offset)|
 |`setRate(rate)`|member, media, controller, 0.5 ≤ rate ≤ 2.0|the adapter takes `rate` when it can|`rate`|
-|`setMedia(media, ref, positionMs = 0)`|member, host, descriptor, `positionMs ≥ 0`|marks the descriptor as the party's own, with `ref` as its file (§9.1), and unbinds the adapter until its epoch arrives (§10.2)|`setMedia`|
-|`clearMedia()`|member, host|none|`clearMedia`|
+|`setMedia(media, ref, positionMs = 0, autoplay = true)`|member, media setter, descriptor, `positionMs ≥ 0`|unbinds the adapter until its epoch arrives, and once sent marks the descriptor as the party's own, with `ref` as its file (§9.1, §10.2)|`setMedia`, with `autoplay` false only when `autoplay` is false, at once or once the one in flight is answered (§10.2)|
+|`clearMedia()`|member, media setter|drops a waiting `setMedia`, and keeps the one in flight from being sent again (§10.2, §14)|`clearMedia`|
 |`setControl(mode)`|member, host|none|`setControl`|
+|`setMediaControl(mode)`|member, host|none|`setMediaControl`|
 |`transferHost(peerId)`|member, host, a participant with that peer ID|none|`transferHost`|
 |`kick(peerId)`|member, host, a participant with that peer ID|none|`kick`|
 |`lock(locked)`|member, host|none|`lock`|
@@ -977,32 +1079,33 @@ Each command checks its preconditions, applies its local effect and sends one me
 
 ### Checks
 
-The checks run in a fixed order. For `play`, `pause`, `seek` and `setRate` it is member, then media, then controller, then values. For the other commands it is member, then host, then the descriptor, value or participant.
+The checks run in a fixed order. For `play`, `pause`, `seek` and `setRate` it is member, then media, then controller, then values. For the other commands it is member, then host or media setter, then the descriptor, value or participant.
 
 Local effects touch the adapter only while it is bound. Some commands have details of their own:
 
-- A `seek` command's local seek is unclamped. It counts as an SDK seek for the cooldown and for `loading`.
+- A `seek` command's local seek is unclamped. It counts as an SDK seek for the cooldown, the seek duration and `loading`, and it ends a catch-up of §11.2.
 - `pause` also checks its computed `positionMs`, as §2 requires.
 - `setRate` rejects NaN.
-- `setMedia` sends `positionMs` as given, since the new media's timeline is the host's own file.
+- `setMedia` sends `positionMs` as given, since the new media's timeline is the sender's own file.
 
 A participant check accepts connected and disconnected entries, and doesn't refuse the party itself.
 
 A failed check throws without sending and before any local effect. The error tells which check failed:
 
 - `not_in_room` means the party isn't connected, which includes reconnecting.
-- `forbidden` means the party isn't the host, or isn't a controller as §8 defines it.
+- `forbidden` means the party lacks the role the command needs: host, controller or media setter, as §8 defines them.
 - `invalid_message` covers no media, and a value out of range or not an int. It also covers a computed wire value that isn't a valid int, a peer ID not in the room, and a descriptor failing §9.7.
 
 ### The command hold
 
 After `pause`, `seek` or `setRate`, bound or not, a command hold starts. No step runs until one of these happens:
 
-- The next accepted `room` carrying an `action` of §8 arrives.
+- An accepted `room` arrives carrying this party's own `action` of the command: its `by` is this party's peer ID and its `kind` is `pause`, `seek` or `rate`, matching the command. For `seek`, the snapshot's `positionMs` is also min(the sent `positionMs`, the media's `durationMs`), where `SPEC.md` §7.8 puts the room. For `rate`, the snapshot's `rate` is also the sent rate.
 - An `error` arrives with `re` `pause`, `seek` or `rate`, matching the command.
+- This party has sent `play` since the command, and an accepted `room` carries this party's own `play` action, or an `error` arrives with `re` `play`. The relay handles a connection's messages in order, so it has handled the held command by then, also when that command changed nothing and so set no action, such as a `pause` of a paused room.
 - 2000 ms pass.
 
-The hold keeps snapshots already in flight from pulling the player back. A new command replaces the hold, and the hold's end runs a step. There is never a hold after `play`, `setMedia` or the host commands.
+The hold keeps snapshots already in flight from pulling the player back. Another participant's action doesn't end it, and neither does a drop. This party's action for an earlier command doesn't either, as far as the SDK can tell it apart: without ids on the wire, an earlier command of the same kind and value, an earlier `play` once `play` has followed, and their refusals look like the answer and end the hold too. A new `pause`, `seek` or `setRate` replaces the hold, and the hold's end runs a step. There is never a hold after `play`, `setMedia` or the host commands, and they leave a running hold in place.
 
 ## 13. Offset
 
@@ -1010,9 +1113,9 @@ The offset shifts the user's file against the room. The local position is the ro
 
 A positive offset means the user's file is ahead, with extra footage before the same scene, such as a longer intro.
 
-`setOffset(ms)` takes an integer from −604800000 to 604800000 inclusive. Anything else throws `invalid_message` and changes nothing. It needs neither a room nor media, and it works while idle or reconnecting. But a value set outside a room is reset by the next `joined`.
+`setOffset(ms)` takes an integer from −604800000 to 604800000 inclusive. Anything else throws `invalid_message` and changes nothing. It needs neither a room nor media, and it works while idle or reconnecting. But a value set outside a room is reset by the next `joined`. It ends a catch-up of §11.2, so the step it runs corrects the player for the new offset at once.
 
-The offset becomes 0 on every new epoch, as §9.1 says. A resumed `joined` with the same epoch keeps it, and so does `resolveAgain()`.
+The offset becomes 0 on every new epoch, as §9.1 says. A resumed `joined` with the same epoch and media keeps it, and so does `resolveAgain()`.
 
 Apps that allow mismatched files SHOULD offer the offset control, with steps of 100 ms and 1 s, a reset, and the mismatch's `deltaMs` as a hint.
 
@@ -1028,6 +1131,8 @@ After `closed` and after `leave()`, the SDK has closed the link itself, so it se
 
 When no message has arrived for 15 s, the SDK closes the connection with status 1000 and treats it as a drop with no status. Every received message, `pong` included, re-arms this timer.
 
+The SDK does the same when the connection of `create` or `join` has no accepted clock sample within the connect timeout of sending it, as §7.1 says. Each resume attempt then needs a sample within its own connect timeout, so a relay whose round trips stay above 1000 ms ends the party as `lost` when the resume window passes.
+
 ### Attempts
 
 On the drop, `connection` becomes `reconnecting`, the status timers stop, the window timer starts and attempt 1 is scheduled.
@@ -1039,27 +1144,35 @@ Each attempt connects to the URL the party joined on, starts a new clock and sen
 - a failed connection, HTTP 429 and 503 included
 - an open timeout
 - no answer in time, as §7.1 defines it
-- the connection closing before the switch
+- the connection closing before the switch, except with status 4000 after its `joined`
 - a malformed `joined` (§8)
 - any `error` other than `resume_failed` or `client_blocked`
 
 After a failed attempt, the SDK closes that connection with status 1000 and schedules the next attempt.
 
+Once the attempt's `joined` has arrived, the relay has made its connection the participant's (`SPEC.md` §7.3), though the SDK switches to it only later, as *While reconnecting* says. Two things on it end the party at once, since `SPEC.md` §16.1 forbids resuming after them. Status 4000 ends it as `replaced`. A `closed` ends it with its reason (§7.4), and the SDK closes the connection with status 1000. Only the other messages wait for the switch.
+
 ### Outcomes
 
 The resume window of §2 is 300000 ms, measured from the drop. When it passes, the party ends with `lost` and the error `unreachable`.
 
-On `joined`, the party is connected again and §7.3 applies. The media is handled as a new epoch only when its epoch changed.
+On `joined`, the party is connected again and §7.3 applies. The media is handled as a new epoch when its epoch changed, and also when its media differs from the party's. The two descriptors are compared as §9.1 compares own media, and null differs from any descriptor. A relay restored from an older state (`SPEC.md` §14) can number another file's epoch as the one the party had, and the media tells them apart.
 
 On `resume_failed` or `client_blocked`, the party ends with `lost` carrying that error. It never joins again on its own.
 
 ### A pending setMedia
 
-A `setMedia` still pending (§10.2) when a reconnect's `joined` has the epoch from before the drop never reached the room. If that snapshot lists this party as host, the SDK sends the same `setMedia` again right after the `status` of §7.3, and it stays pending. Otherwise it stops being pending.
+A reconnect's `joined` answers the `setMedia` still in flight (§10.2) when it starts a new epoch whose media equals that descriptor, compared as §9.1 compares own media. Then the waiting call goes out as §10.2 says.
+
+Otherwise that `setMedia` never reached the room, or a `clearMedia` of this party followed it:
+
+- When a `clearMedia` followed it, it stops being pending and isn't sent again. A waiting call was made after that `clearMedia`, which dropped any earlier one. It goes out right after the `status` of §7.3 as the call in flight when the party is a media setter in the snapshot, and is dropped otherwise.
+- When none followed it and the party is a media setter in the snapshot, the SDK sends the same `setMedia` again right after the `status` of §7.3. It stays in flight, and a waiting call keeps waiting.
+- Otherwise it stops being pending, and a waiting call is dropped.
 
 ### While reconnecting
 
-While reconnecting, the SDK keeps stepping against the last snapshot and the old clock. It switches to the new connection's snapshot and clock together, once that connection has both `joined` and a clock sample. Commands throw `not_in_room`, as §12 says.
+While reconnecting, the SDK keeps stepping against the last snapshot and the old clock. It switches to the new connection's snapshot and clock together, once that connection has both `joined` and a clock sample. Commands throw `not_in_room`, as §12 says. A status 4000 or a `closed` on the new connection doesn't wait for the switch, as *Attempts* says.
 
 When the party ends while a resume attempt is under way, a connection that already sent `resume` is kept until its answer arrives or the connect timeout passes. A `joined` is then answered with `leave`, as §7.2 treats a cancelled `create` or `join`.
 
@@ -1141,7 +1254,7 @@ Each action `kind` describes what happened in the room, and an app can show a to
 |`pause`|the presser|the room paused|"Anna paused"|
 |`seek`|the presser|the room moved to `positionMs`|"Anna jumped to 12:34"|
 |`rate`|the presser|the room plays at `rate`|"Anna set the speed to 1.25×"|
-|`media`|the host|new media (`state.media` holds it) or none (`clearMedia`)|"Anna started Pilot" / "Anna stopped the video"|
+|`media`|the sender|new media (`state.media` holds it) or none (`clearMedia`)|"Anna started Pilot" / "Anna stopped the video"|
 |`stall`|the stalled participant|the room waits for them|"Waiting for Anna"|
 |`ended`|none|the media reached its end, and the room paused there|"Finished"|
 |`host`|the old host, or none|the participant with `host` true is the new host|"Ben is now the host"|
@@ -1215,9 +1328,10 @@ fun seek(positionMs: Long)
 fun setRate(rate: Double)
 fun setOffset(offsetMs: Long)
 
-fun setMedia(media: Media, ref: T, positionMs: Long = 0)
+fun setMedia(media: Media, ref: T, positionMs: Long = 0, autoplay: Boolean = true)
 fun clearMedia()
 fun setControl(mode: Control)
+fun setMediaControl(mode: Control)
 fun transferHost(peerId: String)
 fun kick(peerId: String)
 fun lock(locked: Boolean)
@@ -1290,7 +1404,7 @@ The reads are cheap and synchronous, since the SDK reads them on every tick of �
 
 #### Commands
 
-Commands return when the player has done them. A `seek` that returns early makes the SDK measure mid-seek positions. A command must finish or throw, because a hung one holds its lane and the release completion of §11.2.
+Commands return when the player has done them. A `seek` that returns early makes the SDK measure mid-seek positions, and too short a seek duration for the lead of §11.2. A command must finish or throw, because a hung one holds its lane and the release completion of §11.2.
 
 `play` throws when the player refuses to start, such as a browser blocking playback without a user gesture. The SDK then reports `loading` and emits `PlayBlocked` (§10.2).
 
@@ -1339,13 +1453,19 @@ data class PartyState<T>(
     val me: Participant?                // own entry of room.participants
     val isHost: Boolean
     val canControl: Boolean             // host, or own entry present and control is everyone
+    val canSetMedia: Boolean            // host, or own entry present and mediaControl is everyone
 }
 
 data class Room(
     val rev: Long, val code: String, val epoch: Long, val phase: Phase, val positionMs: Long, val atMs: Long,
     val rate: Double, val control: Control, val locked: Boolean, val waitingOn: List<String>,
-    val participants: List<Participant>,
+    val participants: List<Participant>, val autoplay: Boolean, val mediaControl: Control,
 )
+```
+
+`Room.autoplay` is true and `Room.mediaControl` is `host` when the snapshot leaves them out, as a relay that predates them does (`SPEC.md` §9.1). Members that a 1.x release adds to `Room` come last, and Kotlin gives them a default, so that code which builds a `Room` keeps compiling.
+
+```kotlin
 data class Participant(
     val peerId: String, val name: String, val client: String, val host: Boolean, val connected: Boolean,
     val player: PlayerState, val match: Match?, val offsetMs: Long,
@@ -1384,7 +1504,8 @@ Every app does these things:
 - It writes a `PlayerAdapter` with the reads and `play`, `pause` and `seek`. In Dart, it extends `PlayerAdapter` (§16.4, §16.8).
 - It opens `state.choice` whenever it changes, and calls `attachPlayer(player, ref)` once per opened file, with the `ref` of the file it opened (§10.2). A player already playing `choice.ref` isn't reopened, nor attached again while it is still attached.
 - After `Ended`, which releases the adapter, it attaches a player that still has its file open again, before or after the next `create` or `join` (§7.4, §10.2).
-- As host, it calls `setMedia(media, ref)` with the `ref` that reopens the shared file, and `attachPlayer(player, ref)` with that `ref` once it's open. The two calls can come in either order (§10.2).
+- To share media, as a media setter (`canSetMedia`), it calls `setMedia(media, ref)` with the `ref` that reopens the shared file, and `attachPlayer(player, ref)` with that `ref` once it's open. The two calls can come in either order (§10.2).
+- It advances to the next item on its own only as host (`isHost`), also when `canSetMedia` is true, so that the end of media brings one `setMedia` (`SPEC.md` §12.11).
 - It calls `detachPlayer()` when the user leaves the player or the app goes to the background.
 - It awaits the completion of `detachPlayer` or `close()` before disposing a player (§11.2).
 - It answers `state.mismatch` with `acceptMismatch()`, `declineMismatch()` or `choose(candidate)` (§9.6).
@@ -1398,6 +1519,7 @@ These are optional:
 - A known `durationMs` on the adapter. It may be null, and then the SDK doesn't protect the end of a shorter file.
 - `playerChanged()`. Without it, changes reach the relay on the next tick.
 - Probes. Candidates may carry durations instead (§9.2).
+- `autoplay` false on `setMedia`, so that the room loads the media and then waits paused for a `play` (`SPEC.md` §7.10).
 - The offset control (§13).
 - Toasts from `Action`, and the participant events.
 - Host controls.
@@ -1430,7 +1552,7 @@ This table maps each concept of §16.1–§16.7 to each language. Longer explana
 |seek accuracy|`val seekAccuracyMs: Long get() = 0`|`int get seekAccuracyMs => 0`|optional `readonly seekAccuracyMs?: number`|`var seekAccuracyMs: Int64 { get }`, `0` by default|
 |published collections|read-only views not backed by a list the SDK still mutates|`List.unmodifiable` and `Map.unmodifiable`|deeply `readonly` types, frozen with `Object.freeze`|value types such as `Array` and `Dictionary`, so the app's copy never changes the party's|
 |`ext`|`JsonObject?`|`Map<String, Object?>?`|`Record<string, unknown>`|`[String: JSONValue]?`|
-|`setMedia`|`setMedia(media, ref, positionMs = 0)`|`setMedia(media, ref, {positionMs = 0})`|`setMedia(media, ref, positionMs = 0)`|`setMedia(_ media: Media, ref: Ref, positionMs: Int64 = 0) throws`|
+|`setMedia`|`setMedia(media, ref, positionMs = 0, autoplay = true)`|`setMedia(media, ref, {positionMs = 0, autoplay = true})`|`setMedia(media, ref, positionMs = 0, autoplay = true)`|`setMedia(_ media: Media, ref: Ref, positionMs: Int64 = 0, autoplay: Bool = true) throws`|
 |`join`|`join(code, create = false)`|`join(code, {create = false})`|`join(code, { create: true })`, an options object whose `create` is false when absent|`join(_ code: String, create: Bool = false) async throws`|
 |`Media` JSON|`parseMedia(json: JsonElement): Media` and `toJson()`|`Media parseMedia(Object? json)` and `toJson()`|plain objects, and `parseMedia(value: unknown): Media`|`parseMedia(_ json: JSONValue) throws -> Media` and `toJSON() -> JSONValue`. `JSONValue(parsing:)` reads JSON text.|
 |threads|a single-threaded scope, on Android a Main scope|one isolate|one event loop|`@MainActor`|

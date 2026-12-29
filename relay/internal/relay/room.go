@@ -63,7 +63,9 @@ type participant struct {
 	offsetMs int64
 
 	statusEpoch   int64 // -1 until the first status
-	unavailable   bool  // the latest status reported match.state unavailable
+	statusHold    int64 // the latest status's holdRev, when hasStatusHold (SPEC.md §7.5)
+	hasStatusHold bool
+	unavailable   bool // the latest status reported match.state unavailable
 	rttMs         int64
 	hasRtt        bool
 	excludedUntil int64
@@ -121,13 +123,16 @@ type Room struct {
 	dirty           bool // a snapshot field changed since the last broadcast
 	rev             int64
 	epoch           int64
+	holdRev         int64 // the hold revision (SPEC.md §12.3); not persisted
 	phase           string
 	positionMs      int64
 	atMs            int64
 	rate            float64
 	control         string
+	mediaControl    string
 	locked          bool
 	waitingOn       []*participant
+	autoplay        bool           // false only while a wait started by setMedia with autoplay false holds (SPEC.md §12.6); not persisted
 	participants    []*participant // join order
 	host            *participant
 	hostAbsentSince int64 // relay time the host lost its connection; meaningful while host.conn == nil
@@ -148,7 +153,7 @@ type Room struct {
 
 func newRoom(s *Server, code string, now int64) *Room {
 	return &Room{srv: s, code: code, createdAt: time.Now(), phase: phaseIdle, rate: 1, control: controlHost,
-		atMs: now, lastSeekAt: math.MinInt64 / 2}
+		mediaControl: controlHost, autoplay: true, atMs: now, lastSeekAt: math.MinInt64 / 2}
 }
 
 // set assigns a snapshot field and marks the room dirty if the value changed.
@@ -246,9 +251,9 @@ func (r *Room) broadcast(msg []byte) {
 
 func (r *Room) snapshot() *snapshot {
 	s := &snapshot{
-		Rev: r.rev, Code: r.code, Epoch: r.epoch, Phase: r.phase, PositionMs: r.positionMs, AtMs: r.atMs,
-		Rate: r.rate, Control: r.control, Locked: r.locked,
-		WaitingOn:    make([]string, len(r.waitingOn)),
+		Rev: r.rev, Code: r.code, Epoch: r.epoch, HoldRev: r.holdRev, Phase: r.phase, PositionMs: r.positionMs,
+		AtMs: r.atMs, Rate: r.rate, Control: r.control, MediaControl: r.mediaControl, Locked: r.locked,
+		WaitingOn: make([]string, len(r.waitingOn)), Autoplay: r.autoplay,
 		Participants: make([]participantView, len(r.participants)),
 	}
 	for i, p := range r.waitingOn {
@@ -442,6 +447,11 @@ func (r *Room) apply(p *participant, cmd *command, now int64) *relayError {
 			return invalid("the room has no media")
 		}
 		r.playback(p, cmd, now)
+	case "setMedia", "clearMedia":
+		if p != r.host && r.mediaControl != controlEveryone {
+			return &relayError{errForbidden, "only a media setter may send " + cmd.typ}
+		}
+		return r.hostCommand(p, cmd, now)
 	default:
 		if p != r.host {
 			return &relayError{errForbidden, "only the host may send " + cmd.typ}
@@ -457,6 +467,9 @@ func (r *Room) playback(p *participant, cmd *command, now int64) {
 		if r.phase == phasePaused {
 			r.act("play", p.peerID)
 			r.enterWaiting(r.positionMs, waitMs, now, false)
+		} else if r.phase == phaseWaiting && !r.autoplay {
+			set(r, &r.autoplay, true)
+			r.act("play", p.peerID)
 		}
 	case "pause":
 		if r.phase == phasePaused {
@@ -496,7 +509,7 @@ func (r *Room) seek(target int64, by string, now int64) {
 	r.lastSeekAt = now
 	r.act("seek", by)
 	if r.phase == phasePaused {
-		set(r, &r.positionMs, target)
+		r.holdAt(phasePaused, target)
 	} else {
 		r.enterWaiting(target, waitMs, now, false)
 	}
@@ -523,6 +536,7 @@ func (r *Room) hostCommand(p *participant, cmd *command, now int64) *relayError 
 		r.media, r.durationMs, r.newEpoch = cmd.media, cmd.durationMs, true
 		r.clearExclusions()
 		r.act("media", p.peerID)
+		set(r, &r.autoplay, cmd.autoplay)
 		r.enterWaiting(min(cmd.positionMs, r.durationMs), mediaWaitMs, now, false)
 	case "clearMedia":
 		if r.media == nil {
@@ -536,10 +550,13 @@ func (r *Room) hostCommand(p *participant, cmd *command, now int64) *relayError 
 		set(r, &r.phase, phaseIdle)
 		set(r, &r.positionMs, 0)
 		r.setWaitingOn(nil)
+		set(r, &r.autoplay, true)
 		r.stallWait = false
 		r.act("media", p.peerID)
 	case "setControl":
 		set(r, &r.control, cmd.mode)
+	case "setMediaControl":
+		set(r, &r.mediaControl, cmd.mode)
 	case "lock":
 		set(r, &r.locked, cmd.locked)
 	case "transferHost", "kick":
@@ -596,11 +613,16 @@ func (r *Room) counted(p *participant, now int64) bool {
 func (r *Room) notReady(now int64) []*participant {
 	var waiting []*participant
 	for _, p := range r.participants {
-		if r.counted(p, now) && !(p.statusEpoch == r.epoch && p.player == playerReady) {
+		if r.counted(p, now) && !r.ready(p) {
 			waiting = append(waiting, p)
 		}
 	}
 	return waiting
+}
+
+// ready is SPEC.md §12.3: a ready for this epoch, and for this hold when the status names one.
+func (r *Room) ready(p *participant) bool {
+	return p.statusEpoch == r.epoch && p.player == playerReady && (!p.hasStatusHold || p.statusHold == r.holdRev)
 }
 
 func (r *Room) setWaitingOn(w []*participant) {
@@ -616,6 +638,7 @@ func (r *Room) status(p *participant, cmd *command, now int64) {
 	}
 	set(r, &p.offsetMs, cmd.offsetMs)
 	p.statusEpoch = cmd.epoch
+	p.statusHold, p.hasStatusHold = cmd.holdRev, cmd.hasHold
 	p.unavailable = cmd.match != nil && cmd.match.State == matchUnavailable
 	if cmd.hasRtt {
 		p.rttMs, p.hasRtt = cmd.rttMs, true
@@ -670,8 +693,7 @@ func (r *Room) afterPeerEvent(now int64) {
 func (r *Room) enterWaiting(pos, timeoutMs, now int64, byStall bool) {
 	r.stopPlaying()
 	r.stallWait = byStall
-	set(r, &r.phase, phaseWaiting)
-	set(r, &r.positionMs, pos)
+	r.holdAt(phaseWaiting, pos)
 	r.setWaitingOn(r.notReady(now))
 	r.arm(&r.barrier, r.scaledMs(timeoutMs), r.barrierTimeout)
 	if len(r.waitingOn) == 0 {
@@ -690,6 +712,10 @@ func (r *Room) barrierTimeout(now int64) {
 func (r *Room) release(now int64) {
 	r.barrier.stop()
 	r.stallRelease.stop()
+	if !r.autoplay {
+		r.pauseAt(r.positionMs)
+		return
+	}
 	r.stallWait = false
 	set(r, &r.phase, phasePlaying)
 	r.setWaitingOn(nil)
@@ -715,9 +741,19 @@ func (r *Room) release(now int64) {
 func (r *Room) pauseAt(pos int64) {
 	r.stopPlaying()
 	r.stallWait = false
-	set(r, &r.phase, phasePaused)
-	set(r, &r.positionMs, pos)
+	r.holdAt(phasePaused, pos)
 	r.setWaitingOn(nil)
+	set(r, &r.autoplay, true)
+}
+
+// holdAt sets the room to hold in phase at pos. A new hold point, entered from playing or idle or at another
+// position, increases holdRev (SPEC.md §12.3).
+func (r *Room) holdAt(phase string, pos int64) {
+	if (r.phase != phasePaused && r.phase != phaseWaiting) || r.positionMs != pos {
+		set(r, &r.holdRev, r.holdRev+1)
+	}
+	set(r, &r.phase, phase)
+	set(r, &r.positionMs, pos)
 }
 
 // stopPlaying cancels every timer that belongs to playing or waiting.

@@ -21,6 +21,7 @@ func TestRestartRestoresRooms(t *testing.T) {
 	cfg.StateDir = t.TempDir()
 	first := startRelay(t, cfg)
 	host, member := playingRoom(t, first)
+	host.send(msg{"type": "setMediaControl", "mode": "everyone"})
 	host.send(msg{"type": "lock", "locked": true})
 	before := host.until("locked", func(r msg) bool { return r["locked"] == true })
 	first.stop()
@@ -50,6 +51,7 @@ func TestRestartRestoresRooms(t *testing.T) {
 	}{
 		{"phase", r["phase"] == "paused"},
 		{"locked", r["locked"] == true},
+		{"mediaControl", r["mediaControl"] == "everyone"},
 		{"epoch", num(r, "epoch") == 1},
 		{"rev", num(r, "rev") > num(before, "rev")},
 		{"positionMs", num(r, "positionMs") >= 1000 && num(r, "positionMs") <= 5000},
@@ -145,6 +147,71 @@ func TestRestoreRoomAge(t *testing.T) {
 	}
 }
 
+// TestRestoredRoomsExpiringAtStartLeave: with a maximum room age of a few
+// milliseconds, restored rooms expire while later rooms are still being
+// restored. Each one still leaves the registry, so none stays joinable after
+// closing.
+func TestRestoredRoomsExpiringAtStartLeave(t *testing.T) {
+	cfg := testConfig()
+	cfg.StateDir = t.TempDir()
+	cfg.TimerScale = 3.0 / maxRoomAgeMs
+	file := stateFile{Version: stateVersion}
+	createdAt := time.Now().Add(time.Hour).UnixMilli() // counts as now: the whole maximum age is left
+	for i := range 2000 {
+		code := []byte(strings.Repeat("2", codeLength))
+		for j, n := 0, i; n > 0; j, n = j+1, n/len(codeAlphabet) {
+			code[j] = codeAlphabet[n%len(codeAlphabet)]
+		}
+		file.Rooms = append(file.Rooms, roomRecord{Code: string(code), CreatedAt: createdAt, Rev: 1, Rate: 1,
+			Control: controlHost, Participants: []participantRecord{{PeerID: "p1",
+				TokenHash: strings.Repeat("A", 43), Name: "H", Client: "T/1", Host: true}}})
+	}
+	if err := os.WriteFile(filepath.Join(cfg.StateDir, roomsFile), encode(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr := startRelay(t, cfg)
+	for deadline := time.Now().Add(3 * time.Second); tr.srv.roomCount() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d expired rooms stayed in the registry", tr.srv.roomCount())
+		}
+	}
+}
+
+// TestFailedSaveIsRetried: when the write after a room ends fails, the relay
+// writes again without any other change, so the ended room leaves rooms.json
+// once the disk works again.
+func TestFailedSaveIsRetried(t *testing.T) {
+	cfg := testConfig()
+	cfg.StateDir = t.TempDir()
+	path := filepath.Join(cfg.StateDir, roomsFile)
+	saved := func(code string, want bool) {
+		t.Helper()
+		for deadline := time.Now().Add(6 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			data, _ := os.ReadFile(path)
+			if strings.Contains(string(data), code) == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("room in %s: %v, want %v", roomsFile, !want, want)
+			}
+		}
+	}
+	tr := startRelay(t, cfg)
+	host := tr.dial()
+	host.create("Host", "Test/1.0")
+	saved(host.code, true)
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil { // the next write can't create its temporary file
+		t.Fatal(err)
+	}
+	host.send(msg{"type": "end"})
+	host.expect("closed")
+	time.Sleep(2 * minSaveInterval) // the write after the end has failed
+	if err := os.Remove(path + ".tmp"); err != nil {
+		t.Fatal(err)
+	}
+	saved(host.code, false)
+}
+
 // TestRestoreChecksOffsets: a saved participant's offsetMs past ±604800000
 // makes the room invalid, as a status with it would have been refused.
 func TestRestoreChecksOffsets(t *testing.T) {
@@ -165,6 +232,35 @@ func TestRestoreChecksOffsets(t *testing.T) {
 		}
 		if r != nil {
 			r.mu.Lock()
+			r.closed = true
+			r.mu.Unlock()
+		}
+	}
+}
+
+// A record written before mediaControl existed restores as host; an unknown
+// value makes the record bad.
+func TestRestoreMediaControl(t *testing.T) {
+	s, err := New(testConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		stored, want string
+		ok           bool
+	}{{"", controlHost, true}, {controlEveryone, controlEveryone, true}, {"anyone", "", false}} {
+		rec := roomRecord{Code: "K7MQ2X", CreatedAt: time.Now().UnixMilli(), Rev: 1, Rate: 1, Control: controlHost,
+			MediaControl: tc.stored, Participants: []participantRecord{{PeerID: "p1", TokenHash: strings.Repeat("A", 43),
+				Name: "H", Client: "T/1", Host: true}}}
+		r, err := s.restoreRoom(&rec, s.now(), time.Now())
+		if (err == nil) != tc.ok {
+			t.Errorf("mediaControl %q: %v", tc.stored, err)
+		}
+		if r != nil {
+			r.mu.Lock()
+			if r.mediaControl != tc.want {
+				t.Errorf("mediaControl %q restored as %q", tc.stored, r.mediaControl)
+			}
 			r.closed = true
 			r.mu.Unlock()
 		}

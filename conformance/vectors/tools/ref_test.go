@@ -65,7 +65,7 @@ func TestClockBoundaries(t *testing.T) {
 func TestReconcileBands(t *testing.T) {
 	base := ReconcileIn{
 		Room: Room{"playing", 0, 0, 1}, DurationMs: 1e7, ServerNowMs: 100000,
-		Player: Player{PositionMs: 100000, CanSetRate: true, Rate: 1},
+		Player: Player{PositionMs: 100000, CanSetRate: true, Rate: new(1.0)},
 	}
 	do := func(drift int64, nudging, canSetRate bool) ReconcileOut {
 		in := base
@@ -73,7 +73,7 @@ func TestReconcileBands(t *testing.T) {
 		in.Nudging = nudging
 		in.Player.CanSetRate = canSetRate
 		if nudging {
-			in.Player.Rate = 0.96
+			in.Player.Rate = new(0.96)
 		}
 		return Reconcile(in)
 	}
@@ -93,11 +93,11 @@ func TestReconcileBands(t *testing.T) {
 		{350, false, true, "", false},
 		{351, false, true, "setRate ", true},
 		{2000, false, true, "setRate ", true},
-		{2001, false, true, "seek ", false},
+		{2001, false, true, "pause seek ", false},
 		{150, true, true, "", true},
 		{149, true, true, "setRate ", false},
 		{1000, false, false, "", false},
-		{1001, false, false, "seek ", false},
+		{1001, false, false, "pause seek ", false},
 	} {
 		got := do(c.drift, c.nudging, c.canRate)
 		if kinds(got) != c.wantActions || got.Nudging != c.wantNudgingAfter {
@@ -118,11 +118,92 @@ func TestReconcileBands(t *testing.T) {
 	}
 }
 
+// A catch-up seek leads by the last seek's and play's durations plus a margin of a quarter of them, at least 250 and
+// at most 5000 ms, and the paused player then waits ceil(drift / rate) ms less the play's duration for the room; after
+// three catch-ups in a row the cooldown is the last seek's duration plus 5000 ms, doubling to at most 30000 ms.
+func TestReconcileCatchUp(t *testing.T) {
+	in := func(drift int64, took *int64) ReconcileIn {
+		return ReconcileIn{
+			Room: Room{"playing", 0, 0, 1}, DurationMs: 1e7, ServerNowMs: 100000, SeekTookMs: took,
+			Player: Player{PositionMs: 100000 + drift, CanSetRate: false, Rate: new(1.0)},
+		}
+	}
+	seekTo := func(o ReconcileOut) int64 {
+		for _, a := range o.Actions {
+			if a.Do == "seek" {
+				return *a.PositionMs
+			}
+		}
+		return -1
+	}
+	for _, c := range []struct {
+		took *int64
+		want int64
+	}{
+		{nil, 100250}, {new(int64(0)), 100250}, {new(int64(1003)), 101253}, {new(int64(1004)), 101255},
+		{new(int64(2000)), 102500}, {new(int64(8000)), 110000}, {new(int64(13000)), 116250},
+		{new(int64(20000)), 125000}, {new(int64(40000)), 145000},
+	} {
+		got := Reconcile(in(-5000, c.took))
+		if seekTo(got) != c.want || !got.CatchingUp || got.CatchUps != 1 || len(got.Actions) != 2 {
+			t.Errorf("took %v: %+v", c.took, got)
+		}
+	}
+	wait := in(625, nil)
+	wait.Player.Paused, wait.CatchingUp, wait.CatchUps = true, true, 1
+	wait.Room.Rate, wait.ServerNowMs = 0.5, 200000
+	if got := Reconcile(wait); len(got.Actions) != 0 || got.PlayInMs == nil || *got.PlayInMs != 1250 || !got.CatchingUp {
+		t.Errorf("wait at rate 0.5: %+v", got)
+	}
+	// A play that takes 3000 ms: the lead adds it, and the wait ends that much early, playing at once once within it.
+	slow := in(-5000, new(int64(500)))
+	slow.PlayTookMs = new(int64(3000))
+	if got := Reconcile(slow); seekTo(got) != 104375 {
+		t.Errorf("lead with a 3000 ms play: %+v", got)
+	}
+	for _, c := range []struct {
+		drift, playIn int64
+		play          bool
+	}{{4375, 1375, false}, {3001, 1, false}, {3000, 0, true}, {1, 0, true}} {
+		w := in(c.drift, nil)
+		w.Player.Paused, w.CatchingUp, w.CatchUps, w.PlayTookMs = true, true, 1, new(int64(3000))
+		got := Reconcile(w)
+		played := len(got.Actions) == 1 && got.Actions[0].Do == "play"
+		if played != c.play || (c.playIn > 0) != (got.PlayInMs != nil) || (got.PlayInMs != nil && *got.PlayInMs != c.playIn) ||
+			got.CatchUps != 1 || got.CatchingUp == c.play {
+			t.Errorf("wait %d ms ahead with a 3000 ms play: %+v", c.drift, got)
+		}
+	}
+	// Only a running player within the threshold ends the count; a paused one plays and keeps it.
+	paused := in(-100, nil)
+	paused.Player.Paused, paused.CatchUps = true, 2
+	if got := Reconcile(paused); got.CatchUps != 2 {
+		t.Errorf("paused within the threshold: %+v", got)
+	}
+	paused.Player.Paused = false
+	if got := Reconcile(paused); got.CatchUps != 0 {
+		t.Errorf("running within the threshold: %+v", got)
+	}
+	for _, c := range []struct {
+		catchUps, since int64
+		seek            bool
+	}{
+		{2, 2000, true}, {3, 6999, false}, {3, 7000, true}, {4, 11999, false}, {4, 12000, true},
+		{6, 31999, false}, {6, 32000, true}, {60, 32000, true},
+	} {
+		backoff := in(-5000, new(int64(2000)))
+		backoff.CatchUps, backoff.SinceSeekMs = c.catchUps, new(c.since)
+		if got := Reconcile(backoff); (seekTo(got) >= 0) != c.seek {
+			t.Errorf("catchUps %d since %d: %+v", c.catchUps, c.since, got)
+		}
+	}
+}
+
 func TestReconcileSeekAccuracy(t *testing.T) {
 	in := func(drift, accuracy int64, canSetRate bool) ReconcileIn {
 		return ReconcileIn{
 			Room: Room{"playing", 0, 0, 1}, DurationMs: 1e7, ServerNowMs: 100000,
-			Player: Player{PositionMs: 100000 + drift, CanSetRate: canSetRate, Rate: 1, SeekAccuracyMs: accuracy},
+			Player: Player{PositionMs: 100000 + drift, CanSetRate: canSetRate, Rate: new(1.0), SeekAccuracyMs: accuracy},
 		}
 	}
 	seeks := func(o ReconcileOut) bool {
@@ -310,6 +391,16 @@ func TestMediaSizes(t *testing.T) {
 	// {"kind":"movie","title":"","durationMs":1} is 42 bytes compact.
 	if !CheckMedia(media(4096-42), true) || CheckMedia(media(4097-42), true) || !CheckMedia(media(4097-42), false) {
 		t.Error("descriptor size limit")
+	}
+	// The SDK drops members it doesn't know inside series and file, so they don't count towards the limit.
+	long := strings.Repeat("a", 4200)
+	for _, d := range []string{
+		`{"kind": "movie", "title": "T", "durationMs": 1, "file": {"title": "` + long + `"}}`,
+		`{"kind": "episode", "title": "T", "durationMs": 1, "series": {"title": "S", "name": "` + long + `"}}`,
+	} {
+		if !CheckMedia([]byte(d), true) {
+			t.Errorf("an unknown nested member counted towards the size limit: %.80s", d)
+		}
 	}
 }
 

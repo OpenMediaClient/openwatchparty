@@ -15,12 +15,16 @@ const NUDGE_EVENTS = ["loadeddata", "canplay", "playing", "waiting", "seeked", "
 interface Commanded {
   paused: boolean;
   rate: number;
+  /** The target of the element seek the adapter started, until the `seeking` event that seek fires. */
   seekTarget: number | null;
 }
 
 /** The adapter of `video` and the record of what it was last commanded. */
 function adapterFor(video: HTMLMediaElement): { adapter: PlayerAdapter; commanded: Commanded } {
   const commanded: Commanded = { paused: video.paused, rate: video.playbackRate, seekTarget: null };
+  // The source of a stall that playback ran into and that a pause hasn't resolved: the element still has no data to
+  // play on with, so it stays buffering until that data comes, the media ends or the source changes.
+  let stalledOn: string | null = null;
   const adapter: PlayerAdapter = {
     get positionMs() {
       return Math.floor(video.currentTime * 1000);
@@ -32,7 +36,10 @@ function adapterFor(video: HTMLMediaElement): { adapter: PlayerAdapter; commande
       return video.paused;
     },
     get buffering() {
-      return !video.paused && !video.ended && video.readyState < HAVE_FUTURE_DATA;
+      const starved = !video.ended && video.readyState < HAVE_FUTURE_DATA;
+      if (!starved || video.currentSrc !== stalledOn) stalledOn = null;
+      if (starved && !video.paused) stalledOn = video.currentSrc;
+      return stalledOn !== null;
     },
     get firstFrameShown() {
       return video.readyState >= HAVE_CURRENT_DATA;
@@ -55,19 +62,30 @@ function adapterFor(video: HTMLMediaElement): { adapter: PlayerAdapter; commande
       if (!video.paused) video.pause();
     },
     seek(positionMs: number) {
-      commanded.seekTarget = positionMs;
-      if (Math.abs(video.currentTime * 1000 - positionMs) >= 1) video.currentTime = positionMs / 1000;
+      if (Math.abs(video.currentTime * 1000 - positionMs) >= 1) {
+        video.currentTime = positionMs / 1000;
+        if (video.seeking) commanded.seekTarget = positionMs;
+      }
       if (!video.seeking) return;
-      const { promise, resolve } = Promise.withResolvers<void>();
-      const done = () => {
+      // Only a seek that lands resolves. One that outlasts the guard, or whose source goes away, rejects, so the SDK
+      // never takes its time for a seek's duration.
+      const { promise, resolve, reject } = Promise.withResolvers<void>();
+      const end = (error: Error | null) => {
         clearTimeout(guard);
-        video.removeEventListener("seeked", done);
-        video.removeEventListener("emptied", done);
-        resolve();
+        video.removeEventListener("seeked", landed);
+        video.removeEventListener("emptied", emptied);
+        commanded.seekTarget = null;
+        if (error === null) resolve();
+        else reject(error);
       };
-      const guard = setTimeout(done, SEEK_GUARD_MS);
-      video.addEventListener("seeked", done);
-      video.addEventListener("emptied", done);
+      // A `seeked` queued before a later seek started arrives while the element still seeks: that seek hasn't landed.
+      const landed = () => {
+        if (!video.seeking) end(null);
+      };
+      const emptied = () => end(new Error("the element's source went away during the seek"));
+      const guard = setTimeout(() => end(new Error(`the seek didn't land within ${SEEK_GUARD_MS} ms`)), SEEK_GUARD_MS);
+      video.addEventListener("seeked", landed);
+      video.addEventListener("emptied", emptied);
       return promise;
     },
     setRate(rate: number) {
@@ -134,7 +152,6 @@ export function attachVideo<T>(party: WatchParty<T>, video: HTMLMediaElement, re
   let seekTimer: TimerHandle | undefined;
   let draggedTo: number | null = null;
   const sendSeek = (at: number) => {
-    commanded.seekTarget = at;
     command(() => party.seek(at));
     seekTimer = setTimeout(() => {
       seekTimer = undefined;
@@ -146,6 +163,9 @@ export function attachVideo<T>(party: WatchParty<T>, video: HTMLMediaElement, re
   const onSeeking = () => {
     const at = Math.floor(video.currentTime * 1000);
     const target = commanded.seekTarget;
+    // The first seeking event after the adapter's own write is that seek's, or the user's when it went elsewhere.
+    // Either way, every later one is the user's.
+    commanded.seekTarget = null;
     if (target !== null && Math.abs(at - target) <= SEEK_SLACK_MS) return;
     if (seekTimer === undefined) sendSeek(at);
     else draggedTo = at;

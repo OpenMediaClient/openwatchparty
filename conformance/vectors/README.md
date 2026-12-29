@@ -144,17 +144,22 @@ The expectation is `pongs[]`. Each pong has a `result`, plus the best `offsetMs`
 
 ### `reconcile.json` (SDK.md §11)
 
-The input holds `room`, `durationMs`, `serverNowMs`, `offsetMs`, `player{positionMs,paused,buffering,durationMs|null,canSetRate,rate,seekAccuracyMs?}`, `nudging` and `sinceSeekMs`.
+The input holds `room`, `durationMs`, `serverNowMs`, `offsetMs`, `player{positionMs,paused,buffering,durationMs|null,canSetRate,rate|null,seekAccuracyMs?}`, `nudging`, `sinceSeekMs`, `seekTookMs`, `playTookMs`, `catchingUp` and `catchUps`.
 
+- `rate` is the applied rate of SDK.md §10.2, the last one set successfully, or null when it is unknown.
 - `seekAccuracyMs` is an int ≥ 0. When it is absent, it counts as 0.
 - A null `sinceSeekMs` means the adapter has cooled down.
+- `seekTookMs` is the seek duration of SDK.md §11.1, or null when no seek has set one.
+- `playTookMs` is the play duration of SDK.md §11.1, or null when no play has set one.
+- `catchingUp` and `catchUps` are the catch-up state the previous step returned.
 
-The expectation holds `actions`, `nudging` and `playInMs`:
+The expectation holds `actions`, `nudging`, `playInMs`, `catchingUp` and `catchUps`:
 
 - `actions` lists the adapter calls in the order pause, setRate, seek, play. Each is `{"do":…}` plus only `rate` or `positionMs`.
-- `playInMs` is the wait for a scheduled local start, rounded up, or null. It is also set when a negative local position delays the start.
+- `playInMs` is the wait for a scheduled local start, or for the room to come within the play duration of a catch-up's landing, rounded up, or null. It is also set when a negative local position delays the start.
+- `catchingUp` and `catchUps` are the catch-up state after the step.
 
-Only a playing seek gets the +250 lead, clamped. A held seek goes to `clamp(positionMs + offsetMs)`.
+Only a playing seek, a catch-up, leads, to where the room will be after the lead, clamped. A held seek goes to `clamp(positionMs + offsetMs)`.
 
 ### `matching.json` (SDK.md §9.4, §9.5)
 
@@ -241,9 +246,9 @@ A call step is `{"call": api, "id"?, …args}`. These are the calls, with their 
 | Area | Calls |
 |---|---|
 | Room | `create`, `join{code,create?}`, `leave`, `end`, `close` |
-| Media | `setMedia{media,ref,positionMs?}`, `clearMedia` |
+| Media | `setMedia{media,ref,positionMs?,autoplay?}`, `clearMedia` |
 | Playback | `play`, `pause`, `seek{ms}`, `setRate{rate}`, `setOffset{ms}` |
-| Host | `setControl{mode}`, `lock{locked}`, `kick{peerId}`, `transferHost{peerId}` |
+| Host | `setControl{mode}`, `setMediaControl{mode}`, `lock{locked}`, `kick{peerId}`, `transferHost{peerId}` |
 | Matching | `choose{candidate}`, `acceptMismatch`, `declineMismatch`, `resolveAgain` |
 | Player | `attachPlayer{player,ref}`, `detachPlayer{player?}`, `playerChanged` |
 | Relays | `refresh` (`Relays.refresh()`) |
@@ -335,8 +340,9 @@ In `done`, `value` is `create`'s code, or `choose`'s or `refresh`'s boolean. `er
 
 | Member | Value |
 |---|---|
-| `connection`, `peerId`, `offsetMs`, `player`, `endReason`, `isHost`, `canControl` | Its value. |
+| `connection`, `peerId`, `offsetMs`, `player`, `endReason`, `isHost`, `canControl`, `canSetMedia` | Its value. |
 | `room` | `rev`, or null. |
+| `autoplay` | `room.autoplay`, or null without a room. |
 | `media` | `title`, or null. |
 | `match` | `{state, deltaMs?}`, or null. |
 | `choice` | `{id, ref}`, or null. |

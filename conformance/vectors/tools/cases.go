@@ -186,7 +186,7 @@ func reconcileTable() Table {
 			Room:        Room{"playing", 60000, at, 1},
 			DurationMs:  dur,
 			ServerNowMs: at + 10000,
-			Player:      Player{PositionMs: 70000, DurationMs: new(int64(dur)), CanSetRate: true, Rate: 1},
+			Player:      Player{PositionMs: 70000, DurationMs: new(int64(dur)), CanSetRate: true, Rate: new(1.0)},
 		}
 	}
 	add := func(name string, change func(*ReconcileIn)) {
@@ -230,7 +230,7 @@ func reconcileTable() Table {
 		in.OffsetMs = -5000
 		in.Player.PositionMs = 0
 	})
-	add("paused: ends a nudge", func(in *ReconcileIn) { paused(in); in.Nudging = true; in.Player.Rate = 0.96 })
+	add("paused: ends a nudge", func(in *ReconcileIn) { paused(in); in.Nudging = true; in.Player.Rate = new(0.96) })
 	add("paused: applies the room rate", func(in *ReconcileIn) { paused(in); in.Room.Rate = 1.25 })
 	add("paused: seek-only player ignores the room rate", func(in *ReconcileIn) {
 		paused(in)
@@ -294,7 +294,7 @@ func reconcileTable() Table {
 	add("negative offset at rate 1.5 rounds the wait up", func(in *ReconcileIn) {
 		in.Room.PositionMs = 0
 		in.Room.Rate = 1.5
-		in.Player.Rate = 1.5
+		in.Player.Rate = new(1.5)
 		in.OffsetMs = -1000
 		in.ServerNowMs = at
 		in.Player.PositionMs = 0
@@ -325,27 +325,27 @@ func reconcileTable() Table {
 	add("playing: 351 ms behind speeds up", func(in *ReconcileIn) { in.Player.PositionMs = 69649 })
 	add("nudging: 150 ms ahead keeps nudging", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 0.96
+		in.Player.Rate = new(0.96)
 		in.Player.PositionMs = 70150
 	})
 	add("nudging: 149 ms ahead ends the nudge", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 0.96
+		in.Player.Rate = new(0.96)
 		in.Player.PositionMs = 70149
 	})
 	add("nudging: 149 ms behind ends the nudge", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 1.04
+		in.Player.Rate = new(1.04)
 		in.Player.PositionMs = 69851
 	})
 	add("nudging: overshoot flips the direction", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 0.96
+		in.Player.Rate = new(0.96)
 		in.Player.PositionMs = 69800
 	})
 	add("nudging: rate already applied", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 1.04
+		in.Player.Rate = new(1.04)
 		in.Player.PositionMs = 69000
 	})
 	add("playing: 2000 ms ahead nudges", func(in *ReconcileIn) { in.Player.PositionMs = 72000 })
@@ -354,7 +354,7 @@ func reconcileTable() Table {
 	add("playing: 2001 ms behind seeks", func(in *ReconcileIn) { in.Player.PositionMs = 67999 })
 	add("playing: seek ends a nudge", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 0.96
+		in.Player.Rate = new(0.96)
 		in.Player.PositionMs = 72500
 	})
 	add("playing: seek waits for the cooldown (1999 ms)", func(in *ReconcileIn) {
@@ -363,7 +363,7 @@ func reconcileTable() Table {
 	})
 	add("playing: cooldown still ends a nudge", func(in *ReconcileIn) {
 		in.Nudging = true
-		in.Player.Rate = 1.04
+		in.Player.Rate = new(1.04)
 		in.Player.PositionMs = 65000
 		in.SinceSeekMs = new(int64(500))
 	})
@@ -377,13 +377,13 @@ func reconcileTable() Table {
 	})
 	add("playing: nudge at room rate 1.25 (slow)", func(in *ReconcileIn) {
 		in.Room.Rate = 1.25
-		in.Player.Rate = 1.25
+		in.Player.Rate = new(1.25)
 		in.ServerNowMs = at + 8000
 		in.Player.PositionMs = 70400
 	})
 	add("playing: nudge at room rate 1.25 (fast)", func(in *ReconcileIn) {
 		in.Room.Rate = 1.25
-		in.Player.Rate = 1.25
+		in.Player.Rate = new(1.25)
 		in.ServerNowMs = at + 8000
 		in.Player.PositionMs = 69600
 	})
@@ -392,7 +392,18 @@ func reconcileTable() Table {
 		in.ServerNowMs = at + 6000
 		in.Player.PositionMs = 69000
 	})
-	add("playing: rate within 0.001 is left alone", func(in *ReconcileIn) { in.Player.Rate = 1.0009 })
+	add("playing: rate within 0.001 is left alone", func(in *ReconcileIn) { in.Player.Rate = new(1.0009) })
+	add("playing: an unknown applied rate is set", func(in *ReconcileIn) { in.Player.Rate = nil })
+	add("paused: an unknown applied rate is set", func(in *ReconcileIn) { paused(in); in.Room.Rate = 1.5; in.Player.Rate = nil })
+	add("nudging: an unknown applied rate is set to the nudge", func(in *ReconcileIn) {
+		in.Nudging = true
+		in.Player.Rate = nil
+		in.Player.PositionMs = 70400
+	})
+	add("seek-only: an unknown applied rate stays unset", func(in *ReconcileIn) {
+		in.Player.CanSetRate = false
+		in.Player.Rate = nil
+	})
 	add("playing: positive offset", func(in *ReconcileIn) { in.OffsetMs = 3000; in.Player.PositionMs = 73000 })
 	add("playing: negative offset", func(in *ReconcileIn) { in.OffsetMs = -3000; in.Player.PositionMs = 67000 })
 	add("playing: offset change seeks", func(in *ReconcileIn) { in.OffsetMs = -3000 })
@@ -400,7 +411,7 @@ func reconcileTable() Table {
 	add("buffering: a nudge stays", func(in *ReconcileIn) {
 		in.Player.Buffering = true
 		in.Nudging = true
-		in.Player.Rate = 1.04
+		in.Player.Rate = new(1.04)
 		in.Player.PositionMs = 69000
 	})
 
@@ -434,6 +445,28 @@ func reconcileTable() Table {
 		in.Room.PositionMs = dur - 12000
 		in.Player.DurationMs = new(int64(dur - 5000))
 		in.Player.PositionMs = dur - 5500
+		in.Player.Paused = true
+	})
+	add("end: a paused player at its file's end stays paused", func(in *ReconcileIn) {
+		in.Room.PositionMs = dur - 12000
+		in.Player.DurationMs = new(int64(dur - 5000))
+		in.Player.PositionMs = dur - 5000
+		in.Player.Paused = true
+	})
+	add("end: a paused player in the last second plays as the room resumes", func(in *ReconcileIn) {
+		in.Room.PositionMs = 59100
+		in.DurationMs = 60000
+		in.ServerNowMs = at
+		in.Player.DurationMs = new(int64(60000))
+		in.Player.PositionMs = 59000
+		in.Player.Paused = true
+	})
+	add("end: a paused 800 ms clip plays from 0", func(in *ReconcileIn) {
+		in.Room.PositionMs = 0
+		in.DurationMs = 800
+		in.ServerNowMs = at + 100
+		in.Player.DurationMs = new(int64(800))
+		in.Player.PositionMs = 0
 		in.Player.Paused = true
 	})
 	add("end: exactly at end - 1000", func(in *ReconcileIn) {
@@ -506,6 +539,292 @@ func reconcileTable() Table {
 		accuracy(in, cantSeek)
 		in.Player.Paused = false
 		in.Player.PositionMs = 10000
+	})
+
+	// Catch-up seeks: they lead by the last seek's duration and wait paused for the room.
+	took := func(in *ReconcileIn, ms int64) { in.SeekTookMs = new(ms) }
+	add("catch-up: the lead grows with the last seek's duration", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 2500)
+	})
+	add("catch-up: the lead adds 250 ms to a seek of up to 1003 ms", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 1003)
+	})
+	add("catch-up: the lead adds a quarter to a seek of 1004 ms", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 1004)
+	})
+	add("catch-up: a 13000 ms seek leads by 13000 ms plus a quarter", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 13000)
+	})
+	add("catch-up: the margin is at most 5000 ms", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 20004)
+	})
+	add("catch-up: a 13000 ms seek waits for the room after landing ahead", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 73250
+		in.CatchingUp = true
+		in.CatchUps = 1
+		took(in, 13000)
+		in.SinceSeekMs = new(int64(13000))
+	})
+	add("catch-up: the lead advances at room rate 2", func(in *ReconcileIn) {
+		in.Room.Rate = 2
+		in.Player.Rate = new(2.0)
+		in.ServerNowMs = at + 5000
+		in.Player.PositionMs = 66000
+		took(in, 2000)
+	})
+	add("catch-up: the lead advances at room rate 0.5", func(in *ReconcileIn) {
+		in.Room.Rate = 0.5
+		in.Player.Rate = new(0.5)
+		in.ServerNowMs = at + 20000
+		in.Player.PositionMs = 66000
+		took(in, 2000)
+	})
+	add("catch-up: the lead stops at the room's end", func(in *ReconcileIn) {
+		in.Room.PositionMs = dur - 2000
+		in.ServerNowMs = at
+		in.Player.DurationMs = new(int64(dur + 10000))
+		in.Player.PositionMs = dur - 5000
+		took(in, 3000)
+	})
+	add("catch-up: at the local file's end - 1000 there is no wait", func(in *ReconcileIn) {
+		in.Player.DurationMs = new(int64(72000))
+		in.Player.PositionMs = 66000
+		took(in, 3000)
+	})
+	add("catch-up: a paused player at the local file's end - 1000 plays", func(in *ReconcileIn) {
+		in.Player.DurationMs = new(int64(72000))
+		in.Player.Paused = true
+		in.Player.PositionMs = 66000
+		took(in, 3000)
+	})
+	add("catch-up: a paused player stays paused", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 66000
+		took(in, 2500)
+	})
+	add("catch-up: seek-only", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Player.PositionMs = 68500
+		took(in, 2500)
+	})
+	add("catch-up: seek-only at room rate 1.5 sets no rate", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Room.Rate = 1.5
+		in.ServerNowMs = at + 8000
+		in.Player.PositionMs = 70000
+		took(in, 2000)
+	})
+	add("catch-up: from ahead with an offset", func(in *ReconcileIn) {
+		in.OffsetMs = -2000
+		in.Player.PositionMs = 72000
+		took(in, 400)
+	})
+	add("catch-up: counts the catch-ups in a row", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 2500)
+		in.SinceSeekMs = new(int64(2500))
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: landed ahead waits for the room", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 70625
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: 1 ms ahead waits 1 ms", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 70001
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: at room rate 2 waits half as long", func(in *ReconcileIn) {
+		in.Room.Rate = 2
+		in.Player.Rate = new(2.0)
+		in.ServerNowMs = at + 5000
+		in.Player.Paused = true
+		in.Player.PositionMs = 71001
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: at room rate 0.5 waits twice as long", func(in *ReconcileIn) {
+		in.Room.Rate = 0.5
+		in.Player.Rate = new(0.5)
+		in.ServerNowMs = at + 20000
+		in.Player.Paused = true
+		in.Player.PositionMs = 70500
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: applies the room rate", func(in *ReconcileIn) {
+		in.Player.Rate = new(1.04)
+		in.Player.Paused = true
+		in.Player.PositionMs = 70500
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: buffering still waits", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.Buffering = true
+		in.Player.PositionMs = 70500
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: 10000 ms ahead waits", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 80000
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: 10001 ms ahead seeks back", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 80001
+		in.CatchingUp = true
+		in.CatchUps = 1
+		in.SeekTookMs = new(int64(100))
+		in.SinceSeekMs = new(int64(2000))
+	})
+	add("catch-up wait: past the room's end is not waited for", func(in *ReconcileIn) {
+		in.Room.PositionMs = dur - 3000
+		in.ServerNowMs = at
+		in.Player.DurationMs = new(int64(dur + 10000))
+		in.Player.Paused = true
+		in.Player.PositionMs = dur + 1
+		in.CatchingUp = true
+		in.CatchUps = 1
+		in.SinceSeekMs = new(int64(2000))
+	})
+	add("catch-up wait: a playing player doesn't wait", func(in *ReconcileIn) {
+		in.Player.PositionMs = 70500
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: the room reached the player, play", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.CatchingUp = true
+		in.CatchUps = 1
+	})
+	add("catch-up wait: landed behind within the threshold, play", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Player.Paused = true
+		in.Player.PositionMs = 69000
+		in.CatchingUp = true
+		in.CatchUps = 2
+		in.SeekTookMs = new(int64(3000))
+		in.SinceSeekMs = new(int64(3000))
+	})
+	add("catch-up wait: without a catch-up a paused player ahead plays", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 70500
+	})
+	add("catch-up: buffering keeps the count", func(in *ReconcileIn) {
+		in.Player.Buffering = true
+		in.Player.PositionMs = 66000
+		in.CatchUps = 2
+	})
+	add("catch-up: held ends the catch-up", func(in *ReconcileIn) {
+		paused(in)
+		in.CatchingUp = true
+		in.CatchUps = 2
+	})
+	add("catch-up: two in a row keep the 2000 ms cooldown", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Player.PositionMs = 67000
+		took(in, 3000)
+		in.SinceSeekMs = new(int64(3000))
+		in.CatchUps = 2
+	})
+	add("backoff: after three in a row, 5000 ms from the last seek's end", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Player.PositionMs = 67000
+		took(in, 3000)
+		in.SinceSeekMs = new(int64(7999))
+		in.CatchUps = 3
+	})
+	add("backoff: after three in a row, seeks at 5000 ms from the last seek's end", func(in *ReconcileIn) {
+		seekOnly(in)
+		in.Player.PositionMs = 67000
+		took(in, 3000)
+		in.SinceSeekMs = new(int64(8000))
+		in.CatchUps = 3
+	})
+	add("backoff: doubles with each further catch-up", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 3000)
+		in.SinceSeekMs = new(int64(12999))
+		in.CatchUps = 4
+	})
+	add("backoff: at most 30000 ms", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 3000)
+		in.SinceSeekMs = new(int64(33000))
+		in.CatchUps = 9
+	})
+	add("backoff: within the threshold the count ends", func(in *ReconcileIn) {
+		in.Player.PositionMs = 69000
+		in.CatchUps = 5
+	})
+
+	// A player that takes long to start: a catch-up leads by the last play's duration too, and plays that much before
+	// the room reaches it.
+	played := func(in *ReconcileIn, ms int64) { in.PlayTookMs = new(ms) }
+	add("slow start: the lead adds the last play's duration", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 500)
+		played(in, 3000)
+	})
+	add("slow start: the lead adds a quarter of the seek and play together", func(in *ReconcileIn) {
+		in.Player.PositionMs = 67000
+		took(in, 2000)
+		played(in, 2000)
+	})
+	add("slow start: the wait ends the play's duration early", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 73875
+		in.CatchingUp = true
+		in.CatchUps = 1
+		played(in, 3000)
+	})
+	add("slow start: within the play's duration of the room it plays at once", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 72999
+		in.CatchingUp = true
+		in.CatchUps = 1
+		played(in, 3000)
+	})
+	add("slow start: exactly the play's duration ahead plays", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 73000
+		in.CatchingUp = true
+		in.CatchUps = 1
+		played(in, 3000)
+	})
+	add("slow start: at room rate 2 the wait counts the play in relay time", func(in *ReconcileIn) {
+		in.Room.Rate = 2
+		in.Player.Rate = new(2.0)
+		in.ServerNowMs = at + 5000
+		in.Player.Paused = true
+		in.Player.PositionMs = 77000
+		in.CatchingUp = true
+		in.CatchUps = 1
+		played(in, 3000)
+	})
+	add("slow start: a paused player in the threshold keeps the count", func(in *ReconcileIn) {
+		in.Player.Paused = true
+		in.Player.PositionMs = 69900
+		in.CatchUps = 2
+		played(in, 3000)
+	})
+	add("slow start: a running player in the threshold ends the count", func(in *ReconcileIn) {
+		in.Player.PositionMs = 69900
+		in.CatchUps = 2
+		played(in, 3000)
 	})
 	return t
 }
@@ -1291,6 +1610,12 @@ func roomCheckTable() Table {
 	add("offsetMs -604800000", withGuest("offsetMs", "-604800000"))
 	add("unknown members are ignored", room("theme", `"dark"`, "participants", list(host("avatar", `"x"`), guest())))
 	add("peer IDs of 16 characters", room("participants", list(host("peerId", `"Ab-_0123456789xy"`), guest())))
+	add("holdRev 0", room("holdRev", "0"))
+	add("holdRev 7", room("holdRev", "7"))
+	add("autoplay false while waiting", room("phase", `"waiting"`, "waitingOn", `["p2"]`, "autoplay", "false"))
+	add("autoplay true while paused", room("phase", `"paused"`, "autoplay", "true"))
+	add("mediaControl everyone", room("mediaControl", `"everyone"`))
+	add("mediaControl host", room("mediaControl", `"host"`))
 
 	add("not an object", `[42]`)
 	for _, k := range []string{"rev", "code", "epoch", "phase", "positionMs", "atMs", "rate", "control", "locked",
@@ -1304,6 +1629,11 @@ func roomCheckTable() Table {
 	add("code of 5 symbols", room("code", `"K7MQ2"`))
 	add("code with a letter outside the alphabet", room("code", `"K7MQ2I"`))
 	add("epoch negative", room("epoch", "-1"))
+	add("holdRev negative", room("holdRev", "-1"))
+	add("holdRev not integral", room("holdRev", "1.5"))
+	add("holdRev a string", room("holdRev", `"3"`))
+	add("holdRev null", room("holdRev", "null"))
+	add("holdRev a boolean", room("holdRev", "true"))
 	add("phase unknown", room("phase", `"stopped"`))
 	add("phase upper case", room("phase", `"Playing"`))
 	add("positionMs negative", room("positionMs", "-1"))
@@ -1318,6 +1648,9 @@ func roomCheckTable() Table {
 	add("rate a string", room("rate", `"1.0"`))
 	add("rate null", room("rate", "null"))
 	add("control unknown", room("control", `"all"`))
+	add("mediaControl in upper case", room("mediaControl", `"Everyone"`))
+	add("mediaControl null", room("mediaControl", "null"))
+	add("mediaControl a number", room("mediaControl", "1"))
 	add("locked a string", room("locked", `"false"`))
 	add("locked a number", room("locked", "0"))
 	add("waitingOn not an array", room("phase", `"waiting"`, "waitingOn", `"p2"`))
@@ -1325,6 +1658,11 @@ func roomCheckTable() Table {
 	add("waitingOn holds a bad peer ID", room("phase", `"waiting"`, "waitingOn", `["p 2"]`))
 	add("waitingOn holds a peer ID twice", room("phase", `"waiting"`, "waitingOn", `["p2", "p2"]`))
 	add("waitingOn not empty while playing", room("waitingOn", `["p2"]`))
+	add("autoplay false while paused", room("phase", `"paused"`, "autoplay", "false"))
+	add("autoplay false while playing", room("autoplay", "false"))
+	add("autoplay false while idle", room("epoch", "0", "phase", `"idle"`, "positionMs", "0", "atMs", "0", "autoplay", "false"))
+	add("autoplay a string", room("phase", `"waiting"`, "waitingOn", `["p2"]`, "autoplay", `"false"`))
+	add("autoplay null", room("phase", `"waiting"`, "waitingOn", `["p2"]`, "autoplay", "null"))
 	add("idle room at a position", room("phase", `"idle"`, "positionMs", "5"))
 	add("action null", room("action", "null"))
 	add("action a string", room("action", `"seek"`))

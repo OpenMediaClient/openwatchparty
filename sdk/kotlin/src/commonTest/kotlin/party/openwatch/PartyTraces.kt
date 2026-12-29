@@ -548,12 +548,13 @@ private class TraceRun(private val setup: JsonObject) {
                 "attachPlayer" -> party.attachPlayer(player(s.string("player")), s.string("ref"))
                 "setMedia" -> {
                     val media = readMedia(s["media"].asObject() ?: fail("media ${s["media"]}")) ?: fail("no Kotlin Media for ${s["media"]}")
-                    party.setMedia(media, s.string("ref"), s.longOrNull("positionMs") ?: 0)
+                    party.setMedia(media, s.string("ref"), s.longOrNull("positionMs") ?: 0, s.booleanOrNull("autoplay") ?: true)
                 }
                 "seek" -> party.seek(s.long("ms"))
                 "setRate" -> party.setRate(s["rate"].asNumber() ?: fail("rate ${s["rate"]}"))
                 "setOffset" -> party.setOffset(s.long("ms"))
                 "setControl" -> party.setControl(Control.entries.firstOrNull { it.wire == s.string("mode") } ?: fail("mode ${s["mode"]}"))
+                "setMediaControl" -> party.setMediaControl(Control.entries.firstOrNull { it.wire == s.string("mode") } ?: fail("mode ${s["mode"]}"))
                 "lock" -> party.lock(s["locked"].asBoolean() ?: fail("locked ${s["locked"]}"))
                 "kick" -> party.kick(s.string("peerId"))
                 "transferHost" -> party.transferHost(s.string("peerId"))
@@ -617,6 +618,7 @@ private class TraceRun(private val setup: JsonObject) {
             "connection" -> json(state.connection.name.lowercase())
             "peerId" -> json(state.peerId)
             "room" -> json(state.room?.rev)
+            "autoplay" -> json(state.room?.autoplay)
             "media" -> json(state.media?.title)
             "match" -> json(state.match?.let { m -> if (m.deltaMs == null) obj("state" to m.state.wire) else obj("state" to m.state.wire, "deltaMs" to m.deltaMs) })
             "choice" -> json(state.choice?.let { obj("id" to it.id, "ref" to it.ref) })
@@ -627,6 +629,7 @@ private class TraceRun(private val setup: JsonObject) {
             "endReason" -> json(state.endReason?.name?.lowercase())
             "isHost" -> json(state.isHost)
             "canControl" -> json(state.canControl)
+            "canSetMedia" -> json(state.canSetMedia)
             "roomPositionMs" -> json(party.roomPositionMs())
             else -> fail("unknown state field $field")
         }
@@ -665,6 +668,8 @@ private fun JsonObject.longOrNull(key: String): Long? = when (val v = get(key)) 
     null, is JsonNull -> null
     else -> v.asInt() ?: fail("$key is $v")
 }
+
+private fun JsonObject.booleanOrNull(key: String): Boolean? = get(key)?.let { it.asBoolean() ?: fail("$key is $it") }
 
 private fun json(value: Any?): JsonElement = when (value) {
     null -> JsonNull

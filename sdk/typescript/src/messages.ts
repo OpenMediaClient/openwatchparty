@@ -19,6 +19,8 @@ export interface Joined {
   peerId: string;
   token: string;
   room: Room;
+  /** The snapshot's hold revision, null when it has none (SDK.md §8). */
+  holdRev: number | null;
   media: Media | null;
 }
 
@@ -42,22 +44,27 @@ function int(v: unknown, min = -Number.MAX_SAFE_INTEGER, max = Number.MAX_SAFE_I
  */
 function parseRoom(v: unknown): Room | null {
   if (!isObject(v)) return null;
-  const { rev, code, epoch, phase, positionMs, atMs, rate, control, locked, waitingOn, participants } = v;
+  const { rev, code, epoch, holdRev, phase, positionMs, atMs, rate, control, locked, waitingOn, autoplay, mediaControl } = v;
+  const { participants } = v;
   if (
     !int(rev, 1) ||
     typeof code !== "string" ||
     !CODE.test(code) ||
     !int(epoch, 0) ||
+    (holdRev !== undefined && !int(holdRev, 0)) ||
     (phase !== "idle" && phase !== "paused" && phase !== "waiting" && phase !== "playing") ||
     !int(positionMs, 0, MAX_DURATION_MS) ||
     !int(atMs, 0) ||
     typeof rate !== "number" ||
     !(rate >= 0.5 && rate <= 2) ||
     (control !== "host" && control !== "everyone") ||
+    (mediaControl !== undefined && mediaControl !== "host" && mediaControl !== "everyone") ||
     typeof locked !== "boolean" ||
     !Array.isArray(waitingOn) ||
     !Array.isArray(participants) ||
-    participants.length === 0
+    participants.length === 0 ||
+    (autoplay !== undefined && typeof autoplay !== "boolean") ||
+    (autoplay === false && phase !== "waiting")
   ) {
     return null;
   }
@@ -87,7 +94,14 @@ function parseRoom(v: unknown): Room | null {
     locked,
     waitingOn: [...waiting],
     participants: list,
+    autoplay: autoplay ?? true,
+    mediaControl: mediaControl ?? "host",
   });
+}
+
+/** The hold revision of a snapshot that passed `parseRoom`, kept outside `Room`: null when it has none (SDK.md §8). */
+function holdRevOf(v: Record<string, unknown>): number | null {
+  return (v["holdRev"] as number | undefined) ?? null;
 }
 
 function parseParticipant(v: unknown): Participant | null {
@@ -126,16 +140,19 @@ export function mediaMember(v: unknown): Media | null | undefined {
  * a non-empty string and `by` null or a peer ID. Null when either fails. Its `media` is the party's to check, on a new
  * epoch only (SDK.md §9.1).
  */
-export function parseRoomMessage(m: Record<string, unknown>): { room: Room; action: Action | null } | null {
+export function parseRoomMessage(
+  m: Record<string, unknown>,
+): { room: Room; holdRev: number | null; action: Action | null } | null {
   const room = parseRoom(m);
   if (room === null) return null;
-  if (!("action" in m)) return { room, action: null };
+  const holdRev = holdRevOf(m);
+  if (!("action" in m)) return { room, holdRev, action: null };
   const action = m["action"];
   if (!isObject(action) || !("by" in action)) return null;
   const { kind, by } = action;
   if (typeof kind !== "string" || kind === "") return null;
   if (by !== null && !(typeof by === "string" && PEER_ID.test(by))) return null;
-  return { room, action: { kind, by } };
+  return { room, holdRev, action: { kind, by } };
 }
 
 /** @internal A `joined` checked against `joined.schema.json`, its room and media included; null when it fails. */
@@ -148,7 +165,8 @@ export function parseJoined(m: Record<string, unknown>): Joined | null {
   }
   const room = parseRoom(m["room"]);
   const media = mediaMember(m["media"]);
-  return room === null || media === undefined ? null : { code, peerId, token, room, media };
+  if (room === null || media === undefined) return null;
+  return { code, peerId, token, room, holdRev: holdRevOf(m["room"] as Record<string, unknown>), media };
 }
 
 /**
